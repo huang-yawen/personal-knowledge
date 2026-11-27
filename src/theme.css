@@ -395,6 +395,11 @@ a.nav-item:visited { color: var(--text); }
 .citation-mark:hover { background: var(--blue); color: var(--on-accent); }
 .citation-pending { margin: 0 1px; padding: 0 3px; color: var(--muted); font-size: 10px; }
 .citation-invalid { margin: 0 1px; padding: 0 4px; border-radius: 8px; background: var(--accent-red-tint); color: var(--accent-red); font-size: 10px; font-weight: 650; }
+/* 通用知识块：模型自身知识，不是检索到的资料。暖色左边框 + 徽标，读一眼就能和带编号的资料内容分开 */
+.aui-md .aui-md-general { margin: 10px 0; padding: 8px 12px 8px 11px; border-left: 3px solid var(--accent-orange); border-radius: 0 10px 10px 0; background: var(--accent-orange-tint); }
+.aui-md .aui-md-general[data-marked="1"]::before { content: "通用知识"; display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 6px; background: var(--accent-orange); color: #fff; font-size: 11px; font-weight: 600; line-height: 17px; vertical-align: 1px; }
+.aui-md .aui-md-general > :first-child { margin-top: 0; }
+.aui-md .aui-md-general > :last-child { margin-bottom: 0; }
 /* 用户中途停止生成的那条回答 */
 .message-incomplete { margin-top: 8px; display: flex; align-items: center; gap: 6px; color: var(--status-pending); font-size: 12px; }
 

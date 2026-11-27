@@ -131,6 +131,8 @@ export type RetrievalMeta = {
   retrievalQuery: string;
   rewritten: boolean;
   invalidCitations: number;
+  // 通用知识段落里混进来的编号数：这些编号不会生成来源，只用于诊断
+  generalKnowledgeCitations?: number;
   stages: {
     retrievalMs: number | null;
     firstTokenMs: number | null;

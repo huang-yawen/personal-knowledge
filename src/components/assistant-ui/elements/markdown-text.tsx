@@ -17,6 +17,7 @@ import { CheckIcon, CopyIcon } from "lucide-react";
 import { TooltipIconButton } from "@/components/assistant-ui/elements/tooltip-icon-button";
 import { CitationLink } from "@/components/assistant-ui/elements/citation-link";
 import { remarkCitations } from "@/components/assistant-ui/utils/remark-citations";
+import { remarkGeneralKnowledge } from "@/components/assistant-ui/utils/remark-general-knowledge";
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
 import { cn } from "@/lib/utils";
 
@@ -57,7 +58,7 @@ const MarkdownTextImpl: FC<MarkdownTextProps> = ({
 
   return (
     <MarkdownTextPrimitive
-      remarkPlugins={[remarkGfm, remarkCitations]}
+      remarkPlugins={[remarkGfm, remarkGeneralKnowledge, remarkCitations]}
       className="aui-md"
       components={markdownComponents}
       componentsByLanguage={stableComponentsByLanguage}

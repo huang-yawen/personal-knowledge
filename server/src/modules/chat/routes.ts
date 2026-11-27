@@ -25,6 +25,7 @@ import {
 import { estimateTokens, recordUsage } from "../usage";
 import { getSettings, type ReplyStyle } from "../settings/repository";
 import { buildSystemPrompt, PROMPT_VERSION, type PromptOptions } from "./prompt";
+import { collectAnswerCitations } from "./citations";
 import { loadConversationSummary, refreshConversationSummary } from "../conversation/summary";
 import { CHUNKER_VERSION } from "../worker/chunk";
 
@@ -150,15 +151,6 @@ const generateFollowups = async (
   }
 };
 
-// 回答里引用的资料编号，支持 [1]、[1][2]、[1, 2] 这几种写法
-const citedIndexes = (answer: string) => {
-  const indexes = new Set<number>();
-  for (const match of answer.matchAll(/\[(\d+(?:\s*[,，、]\s*\d+)*)\]/g)) {
-    for (const part of match[1].split(/[,，、]/)) indexes.add(Number(part));
-  }
-  return indexes;
-};
-
 const writeEvent = (res: Response, event: object) => {
   // 客户端断开后继续写会抛错或堆积；统一在这里挡掉，调用方不用感知连接状态
   if (res.writableEnded || res.destroyed) return;
@@ -224,6 +216,8 @@ chatRouter.post("/", async (req, res) => {
   let answer = "";
   // 回答里引用了、但不存在于本次资料列表的编号数；只记日志，用于观察引用幻觉
   let invalidCitations = 0;
+  // 通用知识段落里出现的编号数：这些内容不是资料里的，配编号就是编造出处，只记诊断
+  let generalKnowledgeCitations = 0;
   // 中止时要在这里保存已生成的内容，所以放到 try 外面
   let activeConversationId: number | undefined;
   let retrieved: (RetrievedChunk & { index: number })[] = [];
@@ -240,6 +234,7 @@ chatRouter.post("/", async (req, res) => {
     retrievalQuery: truncate(retrievalQuery, 2000),
     rewritten: retrievalQuery !== question,
     invalidCitations,
+    generalKnowledgeCitations,
     stages: {
       retrievalMs: retrievalMs ?? null,
       firstTokenMs: firstTokenMs ?? null,
@@ -345,10 +340,11 @@ chatRouter.post("/", async (req, res) => {
     };
     // 没有检索到资料时也照常调用模型，由提示词引导它用自身知识回答
     usage = await streamAnswer(messages.slice(-config.chat.maxHistoryMessages), chunks, settings.replyStyle, { strict: settings.strictMode, instructions, historySummary }, controller.signal, onDelta);
-    // 只展示回答里真正用 [编号] 引用到的来源；模型用自身知识回答时没有来源
-    const cited = citedIndexes(answer);
-    invalidCitations = [...cited].filter((index) => index < 1 || index > retrieved.length).length;
-    const sources = retrieved.filter((source) => cited.has(source.index));
+    // 只展示回答里真正用 [编号] 引用到的来源；通用知识段落和模型用自身知识回答时都没有来源
+    const citations = collectAnswerCitations(answer);
+    invalidCitations = [...citations.cited].filter((index) => index > retrieved.length).length;
+    generalKnowledgeCitations = citations.generalKnowledgeCitations;
+    const sources = retrieved.filter((source) => citations.cited.has(source.index));
     writeEvent(res, { type: "sources", sources });
     // 完整结束后保存；中途被停止的在 catch 里另存一份并标记为未完成
     if (answer) {
@@ -373,9 +369,10 @@ chatRouter.post("/", async (req, res) => {
     } else if (activeConversationId !== undefined && answer.trim()) {
       // 用户点了停止或关掉页面：把已经生成的部分存下来并标记为未完成。
       // 不存的话刷新后这段内容凭空消失，用户会以为白等了。
-      const cited = citedIndexes(answer);
-      invalidCitations = [...cited].filter((index) => index < 1 || index > retrieved.length).length;
-      const sources = retrieved.filter((source) => cited.has(source.index));
+      const citations = collectAnswerCitations(answer);
+      invalidCitations = [...citations.cited].filter((index) => index > retrieved.length).length;
+      generalKnowledgeCitations = citations.generalKnowledgeCitations;
+      const sources = retrieved.filter((source) => citations.cited.has(source.index));
       await saveAssistantMessage(activeConversationId, answer, sources, true, retrieved.length > 0 ? buildRetrievalMeta() : undefined).catch((saveError: unknown) =>
         console.error("保存中止的回答失败", saveError),
       );
@@ -410,6 +407,8 @@ chatRouter.post("/", async (req, res) => {
         scores,
         // 引用了不存在的编号（模型幻觉），前端会标红并汇总提示
         invalidCitations,
+        // 通用知识段落里混进来的编号数：这些来源被丢弃，不算引用
+        generalKnowledgeCitations,
         topScore: topScore === undefined ? null : Number(topScore.toFixed(3)),
         minScore: config.retrieval.minScore,
         // 精排：applied=实际调用了，degraded=服务不可用已退回向量排序，shadow=只记录未改变结果

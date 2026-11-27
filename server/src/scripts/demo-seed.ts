@@ -34,14 +34,22 @@ if (existing[0]) {
 
 // 知识库：已有就复用，避免重复创建
 const KB_NAME = "示例：这个项目本身";
-const [kbs] = await pool.query<RowDataPacket[]>("SELECT id FROM knowledge_bases WHERE user_id = ? AND name = ?", [userId, KB_NAME]);
+// 回答指令会进系统提示词：写清资料的边界，模型就不会把“项目里没写的通用做法”说成资料里的内容
+const KB_INSTRUCTIONS =
+  "这是本项目自己的文档（README、设计规范、实施计划）。回答优先引用资料，涉及具体数字、配置项或代码位置时以资料为准；资料里没有的部分按通用知识补充，并标明是通用知识。";
+const [kbs] = await pool.query<RowDataPacket[]>("SELECT id, instructions FROM knowledge_bases WHERE user_id = ? AND name = ?", [userId, KB_NAME]);
 let knowledgeBaseId: number;
 if (kbs[0]) {
   knowledgeBaseId = kbs[0].id as number;
+  // 早期创建的演示库没有回答指令，补上；已有内容则不覆盖，避免改掉人工调整过的设置
+  if (!String(kbs[0].instructions ?? "").trim()) {
+    await pool.query("UPDATE knowledge_bases SET instructions = ? WHERE id = ? AND user_id = ?", [KB_INSTRUCTIONS, knowledgeBaseId, userId]);
+    console.log(`已补充回答指令：${KB_NAME}`);
+  }
 } else {
   const [created] = await pool.query<ResultSetHeader>(
     "INSERT INTO knowledge_bases (user_id, name, description, instructions) VALUES (?, ?, ?, ?)",
-    [userId, KB_NAME, "演示用：收录本项目的 README、设计规范与实施计划，可以直接问它「这个项目的检索是怎么做的」。", ""],
+    [userId, KB_NAME, "演示用：收录本项目的 README、设计规范与实施计划，可以直接问它「这个项目的检索是怎么做的」。", KB_INSTRUCTIONS],
   );
   knowledgeBaseId = created.insertId;
   console.log(`已创建知识库：${KB_NAME}（id=${knowledgeBaseId}）`);

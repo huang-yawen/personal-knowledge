@@ -1,17 +1,15 @@
 import { BookOpen, Lightbulb } from "lucide-react";
 import { useAuiState } from "@assistant-ui/react";
 import type { ChatSource, RetrievalMeta } from "@/lib/api";
-import { countInvalidCitations } from "@/lib/citations";
+import { countInvalidCitations, GENERAL_KNOWLEDGE_MARK } from "@/lib/citations";
 import { useReaderStore } from "@/lib/reader-store";
 
-// 模型用自身知识写的段落以这个标记开头（见 server 的提示词）
-const GENERAL_MARK = "【通用知识】";
-
+// 模型用自身知识写的段落以这个标记开头（见 server 的提示词），正文里会渲染成单独的块
 const basisNotes = {
   knowledge: { Icon: BookOpen, text: "以上内容依据知识库资料，来源见上方标签。" },
   mixed: {
     Icon: BookOpen,
-    text: `部分内容来自知识库（带编号，来源见上方标签）；标注“${GENERAL_MARK}”的部分来自模型自身知识，请自行核实。`,
+    text: "部分内容来自知识库（带编号，来源见上方标签）；标有“通用知识”的块来自模型自身知识，请自行核实。",
   },
   general: { Icon: Lightbulb, text: "知识库中没有相关内容，以上为模型根据通用知识的回答，请自行核实。" },
   strictEmpty: { Icon: BookOpen, text: "严格模式：知识库资料不足，没有使用通用知识作答。可在个人中心关闭严格模式。" },
@@ -36,7 +34,7 @@ export function MessageSources() {
 
   const hasSources = Boolean(sources && sources.length > 0);
   const isStrictEmpty = !hasSources && STRICT_EMPTY_MARKS.some((mark) => text.includes(mark));
-  const note = basisNotes[isStrictEmpty ? "strictEmpty" : !hasSources ? "general" : text.includes(GENERAL_MARK) ? "mixed" : "knowledge"];
+  const note = basisNotes[isStrictEmpty ? "strictEmpty" : !hasSources ? "general" : text.includes(GENERAL_KNOWLEDGE_MARK) ? "mixed" : "knowledge"];
   // 回答引用了不存在的编号：正文里标红，这里给一句汇总说明
   const invalidCitations = incomplete ? 0 : countInvalidCitations(text, sources ?? []);
 

@@ -64,3 +64,20 @@ test("此前对话摘要：写入提示词并标明不是资料；没有摘要�
   // 严格模式也要带上，否则长对话在严格模式下会丢上下文
   assert.match(buildSystemPrompt([], "balanced", { strict: true, historySummary }), /此前的对话摘要/);
 });
+
+test("有资料时：通用知识部分限篇幅，且不允许带编号", () => {
+  const prompt = buildSystemPrompt([chunk]);
+  assert.match(prompt, /一般不超过 3 句、总长不超过 300 字/);
+  assert.match(prompt, /通用知识段落里不要出现任何 \[编号\]/);
+  assert.match(prompt, /带 \[编号\] 的句子里只能写资料里的内容/);
+  // 允许在用户明确要求展开时写长，否则写代码、讲步骤会被截断
+  assert.match(prompt, /用户明确要求展开、要代码、要完整步骤/);
+});
+
+test("没有资料时：同样限篇幅，并明确禁止编号（避免编造出处）", () => {
+  const prompt = buildSystemPrompt([]);
+  assert.match(prompt, /总长尽量不超过 300 字/);
+  assert.match(prompt, /不要写 \[编号\]，任何编号都会被当成编造的引用/);
+  assert.doesNotMatch(prompt, /可以充分展开/);
+});
+
