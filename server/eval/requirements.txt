@@ -1,0 +1,11 @@
+# server/eval/ragas_test.py 的依赖（Python 3.10+）
+# 安装：pip install -r server/eval/requirements.txt
+#
+# 说明：旧脚本还要 datasets / pandas，v2 不再用 ragas.evaluate，只用到指标本身，
+# 所以这两个大依赖去掉了。
+ragas>=0.3,<1.0
+aiohttp>=3.9
+openai>=1.40
+instructor>=1.0
+# 可选：裁判应答磁盘缓存（没有它会自动跳过缓存，不影响运行）
+diskcache>=5.6

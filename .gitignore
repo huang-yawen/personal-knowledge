@@ -32,6 +32,9 @@ server/uploads/
 server/tmp/
 # 检索评估报告（每次运行生成，不入库）
 server/eval/reports/
+# Ragas 评估：报告和裁判应答缓存都是运行时生成的
+server/eval/ragas_report.json
+server/eval/.ragas_cache/
 # 后端密钥
 server/.env
 
