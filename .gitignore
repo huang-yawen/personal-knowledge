@@ -40,3 +40,7 @@ server/.env
 
 # 提交时用来传多行提交信息的临时文件
 commit-msg-tmp.txt
+
+# Python evaluation venv & temp fix script
+ragas-env/
+fix_ragas.py

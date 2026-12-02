@@ -233,6 +233,7 @@ class ChatReply:
     chunks: list[dict]
     tokens: int | None
     ms: int
+    retrievalMeta: dict | None = None
 
 
 def parse_sse_block(block: str) -> dict | None:
@@ -311,8 +312,8 @@ class Backend:
 
     # ---------- 问答 ----------
 
-    async def ask(self, question: str) -> ChatReply:
-        payload = {"messages": [{"role": "user", "content": question}], "knowledgeBaseIds": self.settings.kb_ids or []}
+    async def ask(self, messages: list[dict]) -> ChatReply:
+        payload = {"messages": messages, "knowledgeBaseIds": self.settings.kb_ids or []}
         started = time.monotonic()
         async with self.session.post(f"{self.settings.api_base}/chat", json=payload) as resp:
             if resp.status == 429:
@@ -323,14 +324,15 @@ class Backend:
             if resp.status != 200:
                 text = await resp.text()
                 raise ChatError(f"/api/chat HTTP {resp.status}：{text[:200]}")
-            answer, sources, chunks, tokens = await self._read_stream(resp)
-        return ChatReply(answer=answer, sources=sources, chunks=chunks, tokens=tokens, ms=int((time.monotonic() - started) * 1000))
+            answer, sources, chunks, tokens, retrievalMeta = await self._read_stream(resp)
+        return ChatReply(answer=answer, sources=sources, chunks=chunks, tokens=tokens, ms=int((time.monotonic() - started) * 1000), retrievalMeta=retrievalMeta)
 
-    async def _read_stream(self, resp: "aiohttp.ClientResponse") -> tuple[str, list[dict], list[dict], int | None]:
+    async def _read_stream(self, resp: "aiohttp.ClientResponse") -> tuple[str, list[dict], list[dict], int | None, dict | None]:
         parts: list[str] = []
         sources: list[dict] = []
         chunks: list[dict] = []
         tokens: int | None = None
+        retrievalMeta: dict | None = None
         decoder = codecs.getincrementaldecoder("utf-8")("replace")  # 跨块的中文不会被截断
         buffer = ""
         finished = False
@@ -354,6 +356,7 @@ class Backend:
                 elif etype == "saved":
                     meta = event.get("retrievalMeta") or {}
                     chunks = meta.get("chunks") or chunks
+                    retrievalMeta = meta
                 elif etype == "error":
                     raise ChatError(str(event.get("message") or "服务端返回未知错误"))
                 elif etype == "done":
@@ -361,7 +364,7 @@ class Backend:
                     finished = True
             if finished:
                 break
-        return "".join(parts).strip(), sources, chunks, tokens
+        return "".join(parts).strip(), sources, chunks, tokens, retrievalMeta
 
     # ---------- 上下文 ----------
 
@@ -423,11 +426,11 @@ def is_infra_error(message: str) -> bool:
     return any(hint in message for hint in INFRA_HINTS)
 
 
-async def ask_with_retry(backend: Backend, question: str, attempts: int = 3) -> ChatReply:
+async def ask_with_retry(backend: Backend, messages: list[dict], attempts: int = 3) -> ChatReply:
     last_error: Exception | None = None
     for attempt in range(1, attempts + 1):
         try:
-            return await backend.ask(question)
+            return await backend.ask(messages)
         except RateLimited as exc:
             text = str(exc)
             if "额度" in text:  # 每日 token 额度用完，今晚都跑不了
@@ -462,6 +465,8 @@ class Case:
     error: str | None = None
     ms: int = 0
     tokens: int | None = None
+    followupOf: str | None = None
+    generalKnowledgeCitations: int = 0
     metrics: dict[str, float | None] = field(default_factory=lambda: {name: None for name in METRIC_NAMES})
     bad_metrics: dict[str, str] = field(default_factory=dict)
     skipped: dict[str, str] = field(default_factory=dict)
@@ -477,6 +482,8 @@ class Case:
             "error": self.error,
             "ms": self.ms,
             "tokens": self.tokens,
+            "followupOf": self.followupOf,
+            "generalKnowledgeCitations": self.generalKnowledgeCitations,
             "metrics": self.metrics,
             "metricErrors": self.bad_metrics,
             "skipped": self.skipped,
@@ -494,6 +501,8 @@ class Case:
             error=data.get("error"),
             ms=int(data.get("ms") or 0),
             tokens=data.get("tokens"),
+            followupOf=data.get("followupOf"),
+            generalKnowledgeCitations=int(data.get("generalKnowledgeCitations") or 0),
             metrics={name: (data.get("metrics") or {}).get(name) for name in METRIC_NAMES},
             bad_metrics=dict(data.get("metricErrors") or {}),
             skipped=dict(data.get("skipped") or {}),
@@ -541,9 +550,16 @@ async def collect(backend: Backend, cases: list[Case], settings: Settings) -> No
     started = time.monotonic()
     infra_failures = 0
     done = 0
+    cases_by_id = {case.id: case for case in cases}
     for index, case in enumerate(cases, 1):
+        # followup 用例：把上一轮问题作为历史消息带上，与线上多轮对话保持一致
+        messages: list[dict] = [{"role": "user", "content": case.question}]
+        if case.followupOf:
+            prev = cases_by_id.get(case.followupOf)
+            if prev:
+                messages.insert(0, {"role": "user", "content": prev.question})
         try:
-            reply = await ask_with_retry(backend, case.question)
+            reply = await ask_with_retry(backend, messages)
         except FatalError:
             raise
         except Exception as exc:
@@ -564,6 +580,8 @@ async def collect(backend: Backend, cases: list[Case], settings: Settings) -> No
         case.answer = reply.answer
         case.ms = reply.ms
         case.tokens = reply.tokens
+        if reply.retrievalMeta:
+            case.generalKnowledgeCitations = int(reply.retrievalMeta.get("generalKnowledgeCitations", 0) or 0)
         try:
             case.contexts = await backend.build_contexts(reply)
         except Exception as exc:
@@ -906,6 +924,11 @@ def print_summary(report: dict, cases: list[Case]) -> None:
         print("\n没有分数的原因（前 8 条）：")
         for key, count in sorted(reasons.items(), key=lambda item: -item[1])[:8]:
             print(f"  {count:>3} 次  {key}")
+
+    # 通用知识合规率：统计通用知识段落里出现编号（被判定为编造出处）的案例
+    gk_cited = [c for c in cases if (c.generalKnowledgeCitations or 0) > 0]
+    if gk_cited:
+        print(f"\\n通用知识违规（通用知识段落带 [编号]）：{len(gk_cited)}/{len(cases)} 条，共 {sum(c.generalKnowledgeCitations or 0 for c in cases)} 处")
 
     low_cases = []
     for name in METRIC_NAMES:
