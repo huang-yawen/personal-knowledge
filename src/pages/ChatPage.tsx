@@ -1,21 +1,25 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, LibraryBig, Sparkles } from "lucide-react";
+import { ChevronDown, LibraryBig, Sparkles, ShieldCheck } from "lucide-react";
 import { useAui } from "@assistant-ui/react";
 import { Thread } from "@/components/assistant-ui/elements/thread.aui";
 import { FeedbackDialog } from "@/components/FeedbackDialog";
 import { FeedbackNotice } from "@/components/FeedbackNotice";
-import { listKnowledgeBases, type KnowledgeBaseDto } from "@/lib/api";
+import { getSettings, listKnowledgeBases, saveSettings, type SettingsDto } from "@/lib/api";
 import { useChatStore } from "@/lib/chat-store";
 import { MyRuntimeProvider } from "@/MyRuntimeProvider";
 import { useEscapeKey } from "@/hooks/use-escape-key";
 
 export function ChatPage() {
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseDto[]>([]);
+  const [settings, setSettings] = useState<SettingsDto | null>(null);
   const [isScopeOpen, setIsScopeOpen] = useState(false);
   const { knowledgeBaseIds, setKnowledgeBaseIds, threadKey, initialMessages } = useChatStore();
 
   useEffect(() => {
-    listKnowledgeBases().then(setKnowledgeBases).catch(console.error);
+    Promise.all([
+      listKnowledgeBases().then(setKnowledgeBases).catch(console.error),
+      getSettings().then(setSettings).catch(console.error),
+    ]);
   }, []);
 
   // 范围按钮上的文字：全部 / 单个知识库名 / N 个知识库
@@ -30,6 +34,13 @@ export function ChatPage() {
 
   const toggleBase = (id: number) =>
     setKnowledgeBaseIds(knowledgeBaseIds.includes(id) ? knowledgeBaseIds.filter((item) => item !== id) : [...knowledgeBaseIds, id]);
+
+  const toggleStrictMode = async () => {
+    if (!settings) return;
+    const next = !settings.strictMode;
+    setSettings((prev) => (prev ? { ...prev, strictMode: next } : null));
+    await saveSettings({ ...settings, strictMode: next }).catch(console.error);
+  };
 
   return (
     <div className="chat-page">
@@ -58,6 +69,18 @@ export function ChatPage() {
             </>
           )}
         </div>
+        {settings && (
+          <button
+            type="button"
+            className={`strict-toggle ${settings.strictMode ? "active" : ""}`}
+            onClick={toggleStrictMode}
+            aria-pressed={settings.strictMode}
+            title={settings.strictMode ? "关闭仅资料模式" : "开启仅资料模式"}
+          >
+            <ShieldCheck size={14} />
+            <span>仅资料：{settings.strictMode ? "开" : "关"}</span>
+          </button>
+        )}
         <ChatStageStatus />
       </div>
       <div className="chat-workspace">
@@ -107,6 +130,13 @@ function ChatStageStatus() {
 }
 
 function ChatWelcome() {
+  const aui = useAui();
+  const prompts = [
+    "总结一篇资料的核心观点",
+    "解释一个复杂概念",
+    "从笔记中提炼关键要点",
+    "比较两个相关的技术方案",
+  ];
   return (
     <div className="chat-welcome">
       <span className="chat-welcome-mark">
@@ -115,10 +145,11 @@ function ChatWelcome() {
       <h2>今天想探索什么？</h2>
       <p>我可以基于你的知识库回答问题、解释概念，或帮你整理思路。</p>
       <div className="prompt-grid">
-        <span>总结一篇资料的核心观点</span>
-        <span>解释一个复杂概念</span>
-        <span>从笔记中提炼关键要点</span>
-        <span>比较两个相关的技术方案</span>
+        {prompts.map((p) => (
+          <button key={p} type="button" onClick={() => void aui.composer.setText(p)}>
+            {p}
+          </button>
+        ))}
       </div>
     </div>
   );

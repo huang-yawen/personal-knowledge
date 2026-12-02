@@ -121,8 +121,8 @@ export function NotesPage() {
         if (patch.tags) refreshTagOptions();
         setSaveState(pending.current ? "saving" : "saved");
       } catch {
-        // 失败时把改动放回待保存，下次编辑或切换时会重试
-        pending.current = { ...job, ...pending.current };
+        // 失败时只保留当前笔记的 job，下次编辑或切换时会重试；绝不跨 noteId 合并
+        pending.current = job;
         setSaveState("error");
       }
     });
@@ -147,6 +147,10 @@ export function NotesPage() {
 
   const edit = (patch: NotePatch) => {
     if (!current) return;
+    // 切换到另一篇笔记前，先把上一篇笔记的未保存改动落盘，避免跨 noteId 合并
+    if (pending.current && pending.current.id !== current.id) {
+      void flush();
+    }
     // 已加入知识库的笔记，正文或标题一改动就标记为“有未同步的修改”
     const changesText = patch.title !== undefined || patch.content !== undefined;
     setCurrent({
@@ -157,7 +161,6 @@ export function NotesPage() {
     // 标题、分类被清空时先只改界面，不提交空值（失焦时会补回默认值）
     const { title, category, ...rest } = patch;
     pending.current = {
-      ...pending.current,
       id: current.id,
       ...rest,
       ...(title?.trim() ? { title } : {}),
