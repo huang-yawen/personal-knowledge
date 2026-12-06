@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import mammoth from "mammoth";
 import { extractText, getDocumentProxy } from "unpdf";
+import { htmlToMarkdown } from "./html-md";
 
 export type PageText = { page: number | null; text: string };
 
@@ -65,7 +66,76 @@ const extractPagesTolerant = async (data: Uint8Array): Promise<PageText[]> => {
 // 提取到的文字少于这个字符数，就认为是扫描件
 const SCANNED_THRESHOLD = 30;
 
-const parsePdf = async (buffer: Buffer): Promise<PageText[]> => {
+export type PageSignals = {
+  chars: number;
+  digitRatio: number;
+  numericShare: number;
+  sentenceRatio: number;
+  structured: boolean;
+};
+
+// 表格页的文字层特征：数字多、短词多、几乎没有句号
+export const pageSignals = (text: string): PageSignals => {
+  const compact = text.replace(/\s/g, "");
+  const tokens = text.split(/\s+/).filter(Boolean);
+  const digits = (compact.match(/\d/g) ?? []).length;
+  const numeric = tokens.filter((token) => /^[-+(]?[\d.,%]+[)%]?$/.test(token)).length;
+  const sentences = (compact.match(/[。！？!?]/g) ?? []).length;
+  return {
+    chars: compact.length,
+    digitRatio: compact.length === 0 ? 0 : digits / compact.length,
+    numericShare: tokens.length === 0 ? 0 : numeric / tokens.length,
+    sentenceRatio: compact.length === 0 ? 0 : sentences / compact.length,
+    // 文字层已经是 Markdown 表格（少见，但导出型 PDF 会有），不用再花钱
+    structured: (text.match(/^\s*\|.*\|/gm) ?? []).length >= 2,
+  };
+};
+
+const TABLE_MIN_CHARS = 40;
+
+/**
+ * 判断一页是不是"疑似表格页"，只有疑似页才走视觉模型。
+ *
+ * 判定偏保守：整份 PDF 走视觉模型的成本太高（一页一次请求），
+ * 宁可漏掉纯文字的对照表（文字层本来就能读），也不要为了几行列名把每页都送一遍。
+ */
+export const isTableLikePage = (text: string): boolean => {
+  const signals = pageSignals(text);
+  if (signals.chars < TABLE_MIN_CHARS) return false; // 签署页、纯标题页：太短，没有结构可还原
+  if (signals.structured) return false;
+  if (signals.sentenceRatio > 0.02) return false; // 有正常句子，是正文页
+  return signals.digitRatio >= 0.12 || signals.numericShare >= 0.2;
+};
+
+export const tablePageNumbers = (pages: PageText[], limit = Number.POSITIVE_INFINITY): number[] =>
+  pages
+    .filter((page) => page.page !== null && isTableLikePage(page.text))
+    .map((page) => page.page as number)
+    .slice(0, limit);
+
+// 表格页转换器：把某一页渲染成图片交给视觉模型，返回 Markdown
+export type TablePageConverter = (pdfData: Buffer, page: number) => Promise<string>;
+
+type PdfParseOptions = {
+  // 单元测试注入假转换器，避免联网；生产环境按配置和额度按需加载
+  convertTablePage?: TablePageConverter;
+  maxTablePages?: number;
+};
+
+// 默认转换器：配置关闭时不加载视觉模型，连 config 都不读（单元测试环境没有环境变量）
+const loadTableConverter = async (): Promise<TablePageConverter | null> => {
+  try {
+    const { config } = await import("../../config");
+    if (!config.ocr.tablePages.enabled) return null;
+    const { convertTablePage } = await import("./ocr");
+    return convertTablePage;
+  } catch {
+    // config 在进程启动时就会校验；这里失败只可能是单元测试没注入转换器，按「不转换」处理
+    return null;
+  }
+};
+
+export const parsePdf = async (buffer: Buffer, options: PdfParseOptions = {}): Promise<PageText[]> => {
   const pdfData = stripPdfPrefix(buffer);
   if (!pdfData) throw new Error("PDF 解析失败：文件内容不是有效的 PDF");
   let pages: PageText[];
@@ -81,9 +151,33 @@ const parsePdf = async (buffer: Buffer): Promise<PageText[]> => {
     }
   }
   const chars = pages.reduce((sum, page) => sum + page.text.replace(/\s/g, "").length, 0);
-  if (chars >= SCANNED_THRESHOLD || pages.length === 0) return pages;
-  // OCR 依赖配置和数据库，按需加载，保证本文件能在没有环境变量的单元测试里使用
-  return (await import("./ocr")).ocrPdfPages(pdfData, pages.length);
+  // 整份几乎没字：扫描件，整份走 OCR（逐页文本这条路拿不到内容）
+  if (chars < SCANNED_THRESHOLD && pages.length > 0) {
+    // OCR 依赖配置和数据库，按需加载，保证本文件能在没有环境变量的单元测试里使用
+    return (await import("./ocr")).ocrPdfPages(pdfData, pages.length);
+  }
+
+  const converter = options.convertTablePage ?? (await loadTableConverter());
+  if (!converter) return pages;
+  const limit = options.maxTablePages ?? Number.POSITIVE_INFINITY;
+  for (const pageNumber of tablePageNumbers(pages, limit)) {
+    const original = pages[pageNumber - 1].text;
+    try {
+      const markdown = (await converter(pdfData, pageNumber)).trim();
+      // 视觉模型偶尔只输出表格、或者把长页截断：内容明显少掉一半就认定这次转换不可信，
+      // 宁可保留结构差的文字层，也不能因为「结构化」把正文丢掉
+      const kept = markdown.replace(/\s/g, "").length;
+      const expected = original.replace(/\s/g, "").length;
+      if (markdown && kept >= expected * 0.5) {
+        pages[pageNumber - 1] = { page: pageNumber, text: markdown };
+      } else if (markdown) {
+        console.warn(`第 ${pageNumber} 页表格转换结果比原文字层少（${kept}/${expected} 字），保留原文字层`);
+      }
+    } catch (error) {
+      console.warn(`第 ${pageNumber} 页表格转换失败，保留原文字层`, error instanceof Error ? error.message : error);
+    }
+  }
+  return pages;
 };
 
 // PDF 按页返回并保留页码；TXT / Markdown / Word 没有页的概念，页码为 null
@@ -95,6 +189,12 @@ export const parseFile = async (filePath: string, mimeType: string): Promise<Pag
   if (mimeType === "application/pdf") return parsePdf(buffer);
   if (mimeType === DOCX_MIME) {
     try {
+      // 转 HTML 而不是直接取纯文本：纯文本会把表格拍平成一行一个单元格、标题也只剩一行字，
+      // 切片器就再也认不出「这是表格 / 这是哪一节」。转成 Markdown 后标题层级和表格都能保住
+      const { value: html } = await mammoth.convertToHtml({ buffer });
+      const markdown = htmlToMarkdown(html);
+      if (markdown.trim()) return [{ page: null, text: markdown }];
+      // 样式奇特、转换不出结构的文档退回纯文本，别让整份文档解析失败
       const { value } = await mammoth.extractRawText({ buffer });
       return [{ page: null, text: value }];
     } catch (error) {

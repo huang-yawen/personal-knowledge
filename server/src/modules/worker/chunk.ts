@@ -1,5 +1,6 @@
 // 切片策略版本：换切块规则时改这里，检索诊断和 documents.chunker_version 里能区分新旧文档
-export const CHUNKER_VERSION = "v2";
+// v3：Word 改为先转 HTML 再转 Markdown，标题层级和表格能带进结构化切片（v2 的 Word 文档只有纯文本）
+export const CHUNKER_VERSION = "v3";
 
 export type PageText = { page: number | null; text: string };
 export type ChunkKind = "text" | "table" | "code";

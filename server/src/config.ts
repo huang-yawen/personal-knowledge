@@ -48,6 +48,12 @@ export const config = {
     fallbackModel: process.env.OCR_FALLBACK_MODEL ?? "Qwen/Qwen3-VL-32B-Instruct",
     maxPdfPages: numberEnv("OCR_MAX_PDF_PAGES", 30),
     maxImageBytes: 10 * 1024 * 1024,
+    // 表格页还原：文字层能读、但数字密集且几乎没有句子的页，渲染成图片交给视觉模型转 Markdown 表格。
+    // 只处理疑似页（一页一次请求，按 token 计费），关掉后表格会是每个单元格一行
+    tablePages: {
+      enabled: process.env.OCR_TABLE_PAGES !== "false",
+      maxPages: numberEnv("OCR_TABLE_MAX_PAGES", 5),
+    },
   },
   retrieval: {
     topK: 5,

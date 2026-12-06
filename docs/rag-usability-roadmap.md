@@ -314,6 +314,8 @@ type ChatEvent =
 
 **验收**：新增"表格题"分片；一份带表格的 DOCX/PDF 能解析出 Markdown 表格，问答能引用到表格内容。
 
+> 进度：2026-12-06，DOCX 与 PDF 两条都完成。DOCX 走 `mammoth.convertToHtml → worker/html-md.ts → Markdown`（转换器自己实现，没加依赖）：`#` 标题层级、Markdown 表格、嵌套列表直接进结构化切片，表格切成 `kind=table` 的独立块并带上「文档 > 章节」标题路径，合并单元格内容放第一格、其余补空。PDF 用 `isTableLikePage`（数字密度 ≥ 12% 且句子密度 < 2%）只挑疑似页渲染给视觉模型，提示词改成"转 Markdown 表格、不要合并单元格、不要编造"；单份文档默认最多 5 页（`OCR_TABLE_MAX_PAGES`），可用 `OCR_TABLE_PAGES=false` 整体关掉，单页失败保留原文字层。`CHUNKER_VERSION` 升到 v3，旧文档要 `npm run rechunk` 才会重新解析。评测集里 12 条表格题的语料是 Markdown，不受影响；新链路用真实 docx（`worker/__fixtures__/quarterly-table.docx`）加注入式假转换器覆盖单测，不联网、不确定性的部分不进测试。
+
 ### 3.3 元数据与过滤
 
 **现状**：检索范围只到知识库；没有标签、日期、版本，用户没法问"只查 2026 年的财报"。
