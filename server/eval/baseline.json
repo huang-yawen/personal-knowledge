@@ -1,9 +1,9 @@
 {
   "datasetVersion": 3,
-  "createdAt": "2026-11-24T09:47:45.836Z",
+  "createdAt": "2026-12-06T12:27:04.532Z",
   "config": {
     "minScore": 0.35,
-    "rerank": false,
+    "rerank": true,
     "rerankShadow": false,
     "rerankMinScore": null,
     "hybrid": false,
@@ -13,62 +13,62 @@
   },
   "overall": {
     "answered": 70,
-    "recallAt5": 0.8857142857142857,
+    "recallAt5": 0.9857142857142858,
     "recallAt20": 1,
-    "mrr": 0.687857142857143,
-    "refusalRate": 0.1,
-    "avgMs": 254.35
+    "mrr": 0.8035714285714287,
+    "refusalRate": 0,
+    "avgMs": 923.3625
   },
   "byType": [
     {
       "type": "semantic",
       "count": 25,
-      "recallAt5": 0.8,
+      "recallAt5": 1,
       "recallAt20": 1,
-      "mrr": 0.6533333333333334,
-      "allCovered": 20,
+      "mrr": 0.86,
+      "allCovered": 25,
       "refused": null,
-      "avgMs": 271.96
+      "avgMs": 902.32
     },
     {
       "type": "literal",
       "count": 15,
       "recallAt5": 1,
       "recallAt20": 1,
-      "mrr": 0.7611111111111111,
+      "mrr": 0.6666666666666666,
       "allCovered": 15,
       "refused": null,
-      "avgMs": 262.46666666666664
+      "avgMs": 923.7333333333333
     },
     {
       "type": "table",
       "count": 12,
-      "recallAt5": 0.9166666666666666,
+      "recallAt5": 1,
       "recallAt20": 1,
-      "mrr": 0.75,
-      "allCovered": 11,
+      "mrr": 0.9027777777777778,
+      "allCovered": 12,
       "refused": null,
-      "avgMs": 205.33333333333334
+      "avgMs": 966.9166666666666
     },
     {
       "type": "multi-hop",
       "count": 10,
       "recallAt5": 0.9,
       "recallAt20": 1,
-      "mrr": 0.645,
-      "allCovered": 6,
+      "mrr": 0.7833333333333333,
+      "allCovered": 8,
       "refused": null,
-      "avgMs": 264.3
+      "avgMs": 893.5
     },
     {
       "type": "followup",
       "count": 8,
-      "recallAt5": 0.875,
+      "recallAt5": 1,
       "recallAt20": 1,
-      "mrr": 0.61875,
-      "allCovered": 7,
+      "mrr": 0.7604166666666666,
+      "allCovered": 8,
       "refused": null,
-      "avgMs": 261.75
+      "avgMs": 926.375
     },
     {
       "type": "negative",
@@ -77,8 +77,8 @@
       "recallAt20": null,
       "mrr": null,
       "allCovered": null,
-      "refused": 1,
-      "avgMs": 241.1
+      "refused": 0,
+      "avgMs": 950.6
     }
   ]
 }

@@ -16,18 +16,20 @@ export const toBooleanQuery = (query: string) =>
     .trim();
 
 /**
- * 关键词检索：走 MySQL 的 ngram 全文索引，返回分块 id 和相关性分。
+ * 用一段 BOOLEAN MODE 查询串打 MySQL 的 ngram 全文索引，返回分块 id 和相关性分。
  *
  * 这一路的价值在于「字面命中」——型号、人名、错误码、代码标识符这类内容，
  * 向量检索经常抓不住，而这类查询在个人知识库里很常见。
+ *
+ * 查询串由调用方构造：普通问题用 toBooleanQuery 清理，字面型查询用
+ * route.ts 的 buildLiteralQuery 加上必须命中的短语。
  */
-export const searchKeywordChunks = async (
-  query: string,
+export const searchByBooleanQuery = async (
+  booleanQuery: string,
   options: { knowledgeBaseIds?: number[]; limit?: number } = {},
 ): Promise<KeywordHit[]> => {
-  const booleanQuery = toBooleanQuery(query);
   // 清理后为空（比如整句都是符号）就不查了，避免空查询返回一堆无关结果
-  if (!booleanQuery) return [];
+  if (!booleanQuery.trim()) return [];
 
   const knowledgeBaseIds = options.knowledgeBaseIds ?? [];
   const params: (string | number | number[])[] = [booleanQuery, currentUserId(), booleanQuery];

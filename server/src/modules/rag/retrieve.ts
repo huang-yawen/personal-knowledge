@@ -4,7 +4,8 @@ import { pool } from "../../db";
 import { embedTexts } from "./embedding";
 import { searchPoints } from "./qdrant";
 import { rerankChunks } from "./rerank";
-import { searchKeywordChunks, type KeywordHit } from "./keyword";
+import type { KeywordHit } from "./keyword";
+import { searchLiteralChunks, decideRoute, type RouteDecision } from "./route";
 import { reciprocalRankFusion } from "./fuse";
 import { buildContext, type ChunkKind } from "../worker/chunk";
 import { currentUserId } from "../auth/context";
@@ -48,6 +49,10 @@ export type RetrievalStats = {
   filtered: number;
   // 关键词路命中的条数
   keywordHits: number;
+  // 本次检索实际走哪一路：dense / keyword / both
+  route: "dense" | "keyword" | "both";
+  // 命中字面型规则的原因，用于诊断日志
+  routeReason: string;
   rerankApplied: boolean;
   rerankDegraded: boolean;
   rerankMs: number | null;
@@ -60,11 +65,85 @@ export const emptyRetrievalStats = (): RetrievalStats => ({
   candidates: 0,
   filtered: 0,
   keywordHits: 0,
+  route: "dense",
+  routeReason: "default",
   rerankApplied: false,
   rerankDegraded: false,
   rerankMs: null,
   rerankScores: null,
 });
+
+/**
+ * 将文本切成字符三元gram集合，用于计算两段文本的重复度。
+ */
+const trigramSet = (text: string): Set<string> => {
+  const chars = Array.from(text);
+  const set = new Set<string>();
+  for (let i = 0; i < chars.length - 2; i++) {
+    set.add(chars.slice(i, i + 3).join(""));
+  }
+  return set;
+};
+
+/**
+ * Jaccard 相似度：|A ∩ B| / |A ∪ B|，取值 0~1，越大越重复。
+ */
+const jaccardSimilarity = (a: Set<string>, b: Set<string>): number => {
+  let intersection = 0;
+  for (const x of a) if (b.has(x)) intersection++;
+  const unionSize = a.size + b.size - intersection;
+  return unionSize === 0 ? 0 : intersection / unionSize;
+};
+
+/**
+ * 检索结果去重 + MMR（最大边际相关性）选择。
+ *
+ * 1. Jaccard 去重：相邻重叠块若三元gram Jaccard > 0.8，视为重复，保留得分高的那个。
+ * 2. MMR 贪婪选择：MMR = λ * relevance − (1−λ) * max_{已选} similarity，避免相邻重叠块占满 topK。
+ *
+ * @param cands 已按相关性排序的候选（精排后或向量顺序）
+ * @param limit 最终返回数量（topK）
+ * @param lambda MMR 权重，越大越看重相关性，越小越看重多样性；默认 0.7
+ */
+export const selectDiverse = (
+  cands: RetrievedChunk[],
+  limit: number,
+  lambda = 0.7,
+): RetrievedChunk[] => {
+  // 三元组集合只算一次：MMR 每轮都要两两比较，重复计算会把复杂度从 O(n²) 变成 O(n³)
+  const items = cands.map((chunk) => ({ chunk, grams: trigramSet(chunk.content) }));
+
+  // 1. Jaccard 去重：>0.8 视为重复，保留得分高的
+  const unique: typeof items = [];
+  for (const item of items) {
+    const isDup = unique.some((kept) => jaccardSimilarity(item.grams, kept.grams) > 0.8);
+    if (!isDup) unique.push(item);
+  }
+
+  // 2. MMR 贪婪选择
+  const selected: typeof items = [];
+  const remaining = [...unique];
+  while (selected.length < limit && remaining.length > 0) {
+    let bestIdx = 0;
+    let bestScore = -Infinity;
+    for (let i = 0; i < remaining.length; i++) {
+      const item = remaining[i];
+      const relevance = item.chunk.rerankScore ?? item.chunk.score;
+      let maxSim = 0;
+      for (const sel of selected) {
+        const sim = jaccardSimilarity(item.grams, sel.grams);
+        if (sim > maxSim) maxSim = sim;
+      }
+      const mmr = lambda * relevance - (1 - lambda) * maxSim;
+      if (mmr > bestScore) {
+        bestScore = mmr;
+        bestIdx = i;
+      }
+    }
+    selected.push(remaining.splice(bestIdx, 1)[0]);
+  }
+  return selected.map((item) => item.chunk);
+};
 
 // 请求里的可选 id（如知识库范围）：不传或 null 表示未指定；非法值返回 "invalid"
 export const parseOptionalId = (value: unknown): number | undefined | "invalid" => {
@@ -112,6 +191,8 @@ export const retrieveChunks = async (
     stats?: RetrievalStats;
     rerank?: boolean;
     hybrid?: boolean;
+    // 检索路由策略："auto" 按查询特征自动判定；"dense" 只跑向量；"hybrid" 两路都跑
+    route?: "auto" | "dense" | "hybrid";
     // 精排用的查询；默认与检索串相同。追问时必须带上上一轮主语，否则相关性判断会失准
     rerankQuery?: string;
     // 检索过程中的阶段回调，用于向前端推送「正在精排」这类状态
@@ -119,9 +200,29 @@ export const retrieveChunks = async (
   } = {},
 ): Promise<RetrievedChunk[]> => {
   const wantRerank = options.rerank ?? config.rerank.enabled;
-  const wantHybrid = options.hybrid ?? config.retrieval.hybrid.enabled;
   const finalLimit = options.limit ?? config.retrieval.topK;
+
+  // 最终截断：RETRIEVAL_MMR 打开时先做去重 + MMR 多样性选择，关闭时按分数顺序截断
+  const finalize = (cands: RetrievedChunk[]): RetrievedChunk[] =>
+    config.retrieval.mmr.enabled
+      ? selectDiverse(cands, finalLimit, config.retrieval.mmr.lambda)
+      : cands.slice(0, finalLimit);
+
+  // 路由决策：auto 时字面型查询自动走关键词路，dense/hybrid 由显式配置决定
+  const routeDecision: RouteDecision = decideRoute(
+    query,
+    options.route ?? "auto",
+    config.retrieval.hybrid.enabled,
+  );
+  const wantHybrid = routeDecision.route !== "dense";
+  const literalQuery = routeDecision.literalQuery;
+
   const recallLimit = wantRerank || wantHybrid ? recallPoolSize(finalLimit) : finalLimit;
+
+  if (options.stats) {
+    options.stats.route = routeDecision.route;
+    options.stats.routeReason = routeDecision.routeReason;
+  }
 
   const [vector] = await embedTexts([query]);
   const hits = await searchPoints(vector, {
@@ -133,9 +234,10 @@ export const retrieveChunks = async (
   const kept = filterByScore(hits, minScore);
 
   // 关键词路：补向量检索对专有名词、型号、错误码不敏感的短板。
+  // 字面型查询使用 buildLiteralQuery 构造的带短语/标识符的布尔查询，命中率更高。
   // 这一路失败就退回纯向量结果，不能让主流程挂掉
   const keyword = wantHybrid
-    ? await searchKeywordChunks(query, {
+    ? await searchLiteralChunks(literalQuery, {
         knowledgeBaseIds: options.knowledgeBaseIds,
         limit: config.retrieval.hybrid.keywordLimit,
       }).catch((error: unknown) => {
@@ -207,7 +309,7 @@ export const retrieveChunks = async (
     ];
   });
 
-  if (!wantRerank) return chunks.slice(0, finalLimit);
+  if (!wantRerank) return finalize(chunks);
 
   // 精排：null 表示服务不可用，退回当前顺序；空数组表示精排判定都不相关
   // 只有真的会调用精排时才通知，避免前端显示一个不会发生的阶段
@@ -220,8 +322,8 @@ export const retrieveChunks = async (
     options.stats.rerankDegraded = reranked === null;
     options.stats.rerankScores = reranked?.map((chunk) => Number(chunk.rerankScore.toFixed(3))) ?? null;
   }
-  if (reranked === null) return chunks.slice(0, finalLimit);
+  if (reranked === null) return finalize(chunks);
   // 影子模式：照常打分并记录，但结果仍用当前顺序
-  if (config.rerank.shadow) return chunks.slice(0, finalLimit);
-  return reranked;
+  if (config.rerank.shadow) return finalize(chunks);
+  return finalize(reranked);
 };

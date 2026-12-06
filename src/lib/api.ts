@@ -143,6 +143,10 @@ export type RetrievalMeta = {
     candidates: number;
     filtered: number;
     keywordHits: number;
+    // 本次实际走的检索路：dense 只跑向量，keyword 只跑关键词，both 两路融合
+    route?: "dense" | "keyword" | "both";
+    // 走这一路的原因（literal-query / global-config / forced-*），用于回放坏例时判断路由是否合理
+    routeReason?: string;
     scores: number[];
     topScore: number | null;
     rerank: { applied: boolean; degraded: boolean; ms: number | null; scores: number[] | null };

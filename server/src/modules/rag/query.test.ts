@@ -22,6 +22,15 @@ test("序数类追问带上上一轮问题", () => {
   assert.ok(query.includes("第二点展开说说"));
 });
 
+test("序数类追问在上一轮回答足够长时，改成拼回答内容", () => {
+  const answer = "要点一：结构感知切片按标题切分；要点二：父子块保证上下文完整；要点三：RRF 融合两路名次。";
+  const query = buildRetrievalQuery("第二点展开说说", history("帮我总结一下这篇文档的要点", answer));
+  assert.ok(query.startsWith("要点一：结构感知切片"));
+  assert.ok(query.endsWith("第二点展开说说"));
+  // 「第N点」指的是回答里的第 N 条，上一轮问题反而定位不到，所以不再带上
+  assert.ok(!query.includes("帮我总结一下这篇文档的要点"));
+});
+
 test("整句只是承接词的也算追问", () => {
   for (const question of ["为什么？", "继续", " 展开说说。", "然后呢"]) {
     const query = buildRetrievalQuery(question, history("上一轮的问题", "……"));

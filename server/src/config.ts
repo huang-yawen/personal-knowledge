@@ -66,6 +66,13 @@ export const config = {
       keywordLimit: numberEnv("RETRIEVAL_KEYWORD_LIMIT", 20),
       rrfK: numberEnv("RETRIEVAL_RRF_K", 60),
     },
+    // 结果筛选：先去重相邻重叠块，再用 MMR 在「相关性」和「多样性」之间折中，
+    // 避免父子块、相邻块把 topK 占满。默认关闭：80 条评测集上 recall@5 反而从 98.6% 掉到 94.3%，
+    // 原因是同一段的相邻子块高度重叠，被当成重复删掉的那条往往才是含答案的
+    mmr: {
+      enabled: process.env.RETRIEVAL_MMR === "true",
+      lambda: ratioEnv("RETRIEVAL_MMR_LAMBDA", 0.7),
+    },
   },
   // 精排：向量召回后用一个 cross-encoder 重新排序，决定哪些资料真正进入提示词
   rerank: {

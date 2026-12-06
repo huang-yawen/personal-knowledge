@@ -4,7 +4,13 @@ import { useAui } from "@assistant-ui/react";
 import { Thread } from "@/components/assistant-ui/elements/thread.aui";
 import { FeedbackDialog } from "@/components/FeedbackDialog";
 import { FeedbackNotice } from "@/components/FeedbackNotice";
-import { getSettings, listKnowledgeBases, saveSettings, type SettingsDto } from "@/lib/api";
+import {
+  getSettings,
+  listKnowledgeBases,
+  saveSettings,
+  type KnowledgeBaseDto,
+  type SettingsDto,
+} from "@/lib/api";
 import { useChatStore } from "@/lib/chat-store";
 import { MyRuntimeProvider } from "@/MyRuntimeProvider";
 import { useEscapeKey } from "@/hooks/use-escape-key";

@@ -245,6 +245,9 @@ chatRouter.post("/", async (req, res) => {
       candidates: retrievalStats.candidates,
       filtered: retrievalStats.filtered,
       keywordHits: retrievalStats.keywordHits,
+      // 实际走的检索路和原因：回放坏例时先看这里，判断是路由判错还是排序不行
+      route: retrievalStats.route,
+      routeReason: retrievalStats.routeReason,
       scores,
       topScore: topScore === undefined ? null : Number(topScore.toFixed(3)),
       rerank: {
@@ -400,9 +403,11 @@ chatRouter.post("/", async (req, res) => {
         rewritten: retrievalQuery !== question,
         candidates: retrievalStats.candidates,
         filtered: retrievalStats.filtered,
-        // 混合检索：是否开启、关键词那一路命中多少
+        // 混合检索：是否开启、关键词那一路命中多少、实际走哪一路
         hybrid: config.retrieval.hybrid.enabled,
         keywordHits: retrievalStats.keywordHits,
+        route: retrievalStats.route,
+        routeReason: retrievalStats.routeReason,
         hits,
         scores,
         // 引用了不存在的编号（模型幻觉），前端会标红并汇总提示

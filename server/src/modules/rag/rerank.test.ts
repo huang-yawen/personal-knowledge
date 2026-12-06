@@ -163,7 +163,7 @@ test("成功时返回数组而不是 null，与降级区分开", async () => {
 
 test("正常返回并排序，top_n 与 limit 一致", async () => {
   let received: { top_n?: number } = {};
-  const result = await rerankChunks("问题", chunks, {
+  const result = await rerankChunks("问题：排序", chunks, {
     enabled: true,
     limit: 2,
     fetchImpl: async (_url, init) => {
@@ -184,4 +184,39 @@ test("正常返回并排序，top_n 与 limit 一致", async () => {
     result?.map((item) => item.chunkId),
     [1, 3],
   );
+});
+
+const jsonResults = (results: { index: number; relevance_score: number }[]) => async () =>
+  new Response(JSON.stringify({ results }), { status: 200, headers: { "Content-Type": "application/json" } });
+
+test("同一查询同一 top_n 命中缓存，不再调用接口", async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls++;
+    return jsonResults([{ index: 0, relevance_score: 0.5 }])();
+  };
+  const first = await rerankChunks("问题：缓存", chunks, { enabled: true, limit: 2, fetchImpl });
+  const second = await rerankChunks("问题：缓存", chunks, { enabled: true, limit: 2, fetchImpl });
+  assert.equal(calls, 1);
+  assert.deepEqual(
+    second?.map((item) => item.chunkId),
+    first?.map((item) => item.chunkId),
+  );
+});
+
+test("同一查询换 top_n 不复用缓存，否则返回条数会对不上", async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls++;
+    return jsonResults([
+      { index: 0, relevance_score: 0.9 },
+      { index: 1, relevance_score: 0.8 },
+      { index: 2, relevance_score: 0.7 },
+    ])();
+  };
+  const few = await rerankChunks("问题：换条数", chunks, { enabled: true, limit: 2, fetchImpl });
+  const more = await rerankChunks("问题：换条数", chunks, { enabled: true, limit: 3, fetchImpl });
+  assert.equal(calls, 2);
+  assert.equal(few?.length, 2);
+  assert.equal(more?.length, 3);
 });
