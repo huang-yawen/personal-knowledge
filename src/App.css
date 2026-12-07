@@ -56,3 +56,5 @@
 .reader-chunk.is-target { background:var(--blue-soft); box-shadow:inset 3px 0 0 var(--blue); }
 .reader-empty { color:var(--muted); font-size:13px; }
 .document-copy.is-clickable { cursor:pointer; }
+.document-quality { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--status-pending); font-size:10px; line-height:1.35; }
+.document-quality svg { vertical-align:-2px; margin-right:3px; }

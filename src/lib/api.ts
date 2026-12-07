@@ -11,6 +11,19 @@ export type KnowledgeBaseDto = {
 
 export type DocumentStatusDto = "pending" | "parsing" | "embedding" | "done" | "failed";
 
+// 解析质量快照：level 为 ok 时不提示，warn / bad 在文档列表里标出来
+export type ParseQualityDto = {
+  level: "ok" | "warn" | "bad";
+  score: number;
+  chars: number;
+  pageCount: number | null;
+  charsPerPage: number | null;
+  tableRows: number;
+  headings: number;
+  ocrUsed: boolean;
+  issues: string[];
+};
+
 export type DocumentDto = {
   id: number;
   knowledgeBaseId: number;
@@ -24,6 +37,9 @@ export type DocumentDto = {
   // 处理完成后由 AI 生成，可能为空（笔记生成的文档、额度用完或生成失败时没有）
   summary: string | null;
   suggestedQuestions: string[] | null;
+  // 解析质量：旧文档（迁移前解析）为 null
+  parseQuality: ParseQualityDto | null;
+  needsReview: boolean;
   createdAt: string;
   updatedAt: string;
 };
@@ -241,7 +257,12 @@ export const getOverview = () => request<OverviewDto>("/overview");
 export const listActivities = (before?: number) =>
   request<ActivityDto[]>(`/activities?limit=30${before ? `&before=${before}` : ""}`);
 
-export const retryDocument = (id: number) => request<DocumentDto>(`/documents/${id}/retry`, { method: "POST" });
+// mode=ocr：跳过文字层，把 PDF / 图片按扫描件重新识别（用于「解析质量差」的文档）
+export const retryDocument = (id: number, mode?: "ocr") =>
+  request<DocumentDto>(`/documents/${id}/retry`, {
+    method: "POST",
+    body: mode ? JSON.stringify({ mode }) : undefined,
+  });
 
 export const renameDocument = (id: number, name: string) =>
   request<DocumentDto>(`/documents/${id}`, { method: "PATCH", body: JSON.stringify({ name }) });

@@ -53,7 +53,8 @@ test("stripPdfPrefix：文件头在前 1024 字节内都接受，并去掉前面
 });
 
 test("正常 PDF 能提取文字和页码", async () => {
-  const pages = await parseFile(await writeTemp("a.pdf", buildPdf()), "application/pdf");
+  const { pages, ocrUsed } = await parseFile(await writeTemp("a.pdf", buildPdf()), "application/pdf");
+  assert.equal(ocrUsed, false);
   assert.equal(pages.length, 1);
   assert.equal(pages[0].page, 1);
   assert.match(pages[0].text, /Hello PDF/);
@@ -61,7 +62,7 @@ test("正常 PDF 能提取文字和页码", async () => {
 
 test("文件头前有多余字节的 PDF 也能解析", async () => {
   const data = Buffer.concat([Buffer.from("\r\n\r\n junk "), buildPdf()]);
-  const pages = await parseFile(await writeTemp("b.pdf", data), "application/pdf");
+  const { pages } = await parseFile(await writeTemp("b.pdf", data), "application/pdf");
   assert.match(pages[0].text, /Hello PDF/);
 });
 
@@ -76,7 +77,8 @@ test("不是 zip 的 docx 会报 Word 解析失败", async () => {
 });
 
 test("Word 文档保留标题层级和表格结构，而不是每个单元格一行", async () => {
-  const pages = await parseFile(FIXTURE_DOCX, DOCX_MIME);
+  const { pages, ocrUsed } = await parseFile(FIXTURE_DOCX, DOCX_MIME);
+  assert.equal(ocrUsed, false);
   assert.equal(pages.length, 1);
   assert.equal(pages[0].page, null);
   const markdown = pages[0].text;
@@ -92,7 +94,8 @@ test("Word 文档保留标题层级和表格结构，而不是每个单元格一
 });
 
 test("Word 表格切片后标记为 table，并带上完整的标题路径", async () => {
-  const { chunks, sections } = chunkPages(await parseFile(FIXTURE_DOCX, DOCX_MIME));
+  const { pages } = await parseFile(FIXTURE_DOCX, DOCX_MIME);
+  const { chunks, sections } = chunkPages(pages);
   const table = chunks.find((chunk) => chunk.kind === "table");
   assert.ok(table, "表格应作为一个独立分块，而不是被当成正文");
   assert.match(table.content, /^\| 区域 \| 收入 \| 同比 \| 客户数 \|\n\| --- \| --- \| --- \| --- \|/);
@@ -149,9 +152,10 @@ test("PDF 只把疑似表格页交给视觉模型，其余页保留文字层", a
     },
   });
   assert.deepEqual(calls, [2], "正文页不该触发视觉模型");
-  assert.match(pages[0].text, /quarterly document/);
-  assert.equal(pages[1].page, 2);
-  assert.match(pages[1].text, /^\| 区域 \| 收入 \|/);
+  assert.equal(pages.ocrUsed, false);
+  assert.match(pages.pages[0].text, /quarterly document/);
+  assert.equal(pages.pages[1].page, 2);
+  assert.match(pages.pages[1].text, /^\| 区域 \| 收入 \|/);
 });
 
 test("表格页转换结果明显比原文字层短时，宁可保留原文也不丢正文", async () => {
@@ -162,7 +166,7 @@ test("表格页转换结果明显比原文字层短时，宁可保留原文也�
     // 只输出了一个表头：视觉模型漏读正文时不能直接替换整页
     convertTablePage: async () => "| 区域 | 收入 |\n| --- | --- |",
   });
-  assert.match(pages[0].text, /12800 12\.5/);
+  assert.match(pages.pages[0].text, /12800 12\.5/);
 });
 
 test("表格页转换失败时保留原文字层，不让整份文档失败", async () => {
@@ -172,5 +176,30 @@ test("表格页转换失败时保留原文字层，不让整份文档失败", as
       throw new Error("今日模型额度已用完");
     },
   });
-  assert.match(pages[0].text, /12800 12\.5/);
+  assert.match(pages.pages[0].text, /12800 12\.5/);
+});
+
+test("整份没字的 PDF 走 OCR，并标记 ocrUsed", async () => {
+  const { pages, ocrUsed } = await parseFile(await writeTemp("f.pdf", buildPdf(["BT ET"])), "application/pdf", {
+    ocrPages: async (_pdfData, pageCount) => Array.from({ length: pageCount }, (_, index) => ({ page: index + 1, text: "识别出来的文字" })),
+  });
+  assert.equal(ocrUsed, true);
+  assert.equal(pages.length, 1);
+  assert.equal(pages[0].text, "识别出来的文字");
+});
+
+test("「用 OCR 重新解析」跳过文字层，按页数整份识别", async () => {
+  const buffer = buildPdf([textStream("This page has a perfectly fine text layer."), textStream("Second page too.")]);
+  const calls: number[] = [];
+  const { pages, ocrUsed } = await parseFile(await writeTemp("g.pdf", buffer), "application/pdf", {
+    forceOcr: true,
+    ocrPages: async (_pdfData, pageCount) => {
+      calls.push(pageCount);
+      return Array.from({ length: pageCount }, (_, index) => ({ page: index + 1, text: `第 ${index + 1} 页识别结果` }));
+    },
+  });
+  assert.deepEqual(calls, [2], "强制 OCR 要一次拿到总页数");
+  assert.equal(ocrUsed, true);
+  assert.equal(pages.length, 2);
+  assert.equal(pages[1].text, "第 2 页识别结果");
 });

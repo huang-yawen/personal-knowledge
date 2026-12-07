@@ -8,6 +8,10 @@ export type KnowledgeDocument = {
   errorMessage: string | null;
   // 由笔记生成的文档
   fromNote?: boolean;
+  // 解析质量不理想时的一句说明（含整改建议），正常为 null
+  qualityNote: string | null;
+  // 能否「用 OCR 重新解析」（只有 PDF 和图片有意义）
+  canRecheck: boolean;
 };
 
 export type KnowledgeBase = {

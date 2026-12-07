@@ -11,6 +11,7 @@ import { recordActivity } from "../activity/repository";
 import { removeDocument } from "./remove";
 import { enqueue } from "../worker/queue";
 import { DOCX_MIME, IMAGE_MIMES, sniffImageMime, stripPdfPrefix } from "../worker/parse";
+import type { ParseQuality } from "../worker/quality";
 import { currentUserId, type AuthedRequest } from "../auth/context";
 
 // 只信扩展名，MIME 由服务端按扩展名确定，不使用客户端传来的值
@@ -41,12 +42,17 @@ type DocumentRow = RowDataPacket & {
   sourceNoteId: number | null;
   summary: string | null;
   suggestedQuestions: string[] | null;
+  parseQuality: ParseQuality | null;
+  needsReview: number;
   createdAt: Date;
   updatedAt: Date;
 };
 
 const documentColumns = `id, knowledge_base_id AS knowledgeBaseId, original_name AS name, mime_type AS mimeType,
-  size_bytes AS sizeBytes, status, error_message AS errorMessage, source_note_id AS sourceNoteId, summary, suggested_questions AS suggestedQuestions, created_at AS createdAt, updated_at AS updatedAt`;
+  size_bytes AS sizeBytes, status, error_message AS errorMessage, source_note_id AS sourceNoteId, summary, suggested_questions AS suggestedQuestions, parse_quality AS parseQuality, needs_review AS needsReview, created_at AS createdAt, updated_at AS updatedAt`;
+
+// 能按 OCR 重新解析的类型：PDF 和图片（Word / 文本本来就有文字层，重解析没有意义）
+const canOcrReparse = (mimeType: string) => mimeType === "application/pdf" || Object.values(IMAGE_MIMES).includes(mimeType);
 
 const knowledgeBaseExists = async (id: number) => {
   const [rows] = await pool.query<RowDataPacket[]>("SELECT id FROM knowledge_bases WHERE id = ? AND user_id = ?", [
@@ -243,22 +249,39 @@ documentRouter.get("/documents/:id/chunks", async (req, res) => {
   res.json({ document: docs[0], chunks });
 });
 
-// 失败重试：只允许处理失败的文档，重置状态后重新进入处理队列
+// 重试：失败的文档重新排队；低质量文档可以带 mode=ocr，跳过文字层按扫描件重新解析
 documentRouter.post("/documents/:id/retry", async (req, res) => {
   const id = parseId(req.params.id);
-  const [result] = id
-    ? await pool.query<ResultSetHeader>(
-        "UPDATE documents SET status = 'pending', error_message = NULL WHERE id = ? AND user_id = ? AND status = 'failed'",
-        [id, currentUserId()],
-      )
-    : [undefined];
-  if (!id || !result || result.affectedRows === 0) {
-    res.status(404).json({ error: "文档不存在或不是失败状态" });
+  const [rows] = id
+    ? await pool.query<DocumentRow[]>("SELECT id, mime_type AS mimeType, status FROM documents WHERE id = ? AND user_id = ?", [
+        id,
+        currentUserId(),
+      ])
+    : [[]];
+  if (!id || rows.length === 0) {
+    res.status(404).json({ error: "文档不存在" });
     return;
   }
+  const doc = rows[0];
+  const mode = req.body?.mode === "ocr" ? "ocr" : "text";
+  if (mode === "ocr" && !canOcrReparse(doc.mimeType)) {
+    res.status(400).json({ error: "只有 PDF 和图片可以按 OCR 重新解析" });
+    return;
+  }
+  // 普通重试只对失败文档；OCR 重解析的典型场景是「解析完了但质量差」，所以已完成也允许
+  const allowed = mode === "ocr" ? doc.status === "done" || doc.status === "failed" : doc.status === "failed";
+  if (!allowed) {
+    res.status(409).json({ error: mode === "ocr" ? "只有已完成或已失败的文档可以重新解析" : "文档不是失败状态" });
+    return;
+  }
+  await pool.query("UPDATE documents SET status = 'pending', error_message = NULL, force_ocr = ? WHERE id = ? AND user_id = ?", [
+    mode === "ocr" ? 1 : 0,
+    id,
+    currentUserId(),
+  ]);
   enqueue(id);
-  const [rows] = await pool.query<DocumentRow[]>(`SELECT ${documentColumns} FROM documents WHERE id = ?`, [id]);
-  res.json(rows[0]);
+  const [updated] = await pool.query<DocumentRow[]>(`SELECT ${documentColumns} FROM documents WHERE id = ?`, [id]);
+  res.json(updated[0]);
 });
 
 // 重命名只改显示名称（original_name），磁盘上的随机文件名不变；已保存的引用快照保持当时的名字

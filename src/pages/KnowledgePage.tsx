@@ -1,5 +1,5 @@
-﻿import { useEffect, useRef, useState } from "react";
-import { ChevronRight, CheckCircle2, CircleAlert, FileUp, LibraryBig, Pencil, Plus, RotateCw, Search, Settings2, Sparkles, Trash2, Upload, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ChevronRight, CheckCircle2, CircleAlert, FileUp, LibraryBig, Pencil, Plus, RotateCw, ScanText, Search, Settings2, Sparkles, Trash2, TriangleAlert, Upload, X } from "lucide-react";
 import {
   createKnowledgeBase as createKnowledgeBaseApi,
   deleteDocument,
@@ -38,16 +38,26 @@ const statusLabels: Record<DocumentDto["status"], KnowledgeDocument["status"]> =
   failed: "处理失败",
 };
 
-const toDocument = (dto: DocumentDto): KnowledgeDocument => ({
-  id: dto.id,
-  name: dto.name,
-  type: dto.sourceNoteId !== null ? "笔记" : (dto.name.split(".").pop()?.toUpperCase() ?? "文件"),
-  fromNote: dto.sourceNoteId !== null,
-  size: formatSize(dto.sizeBytes),
-  updated: formatDay(dto.updatedAt),
-  status: statusLabels[dto.status],
-  errorMessage: dto.errorMessage,
-});
+// 能「用 OCR 重新解析」的只有 PDF 和图片：Word / 文本本来就有文字层
+const canRecheck = (mimeType: string) => mimeType === "application/pdf" || mimeType.startsWith("image/");
+
+const toDocument = (dto: DocumentDto): KnowledgeDocument => {
+  // 只有处理完成、且后端判定需要复核时才提示；失败文档由 errorMessage 说明原因
+  const qualityNote =
+    dto.needsReview && dto.status === "done" ? (dto.parseQuality?.issues[0] ?? "解析质量较低，建议重新解析") : null;
+  return {
+    id: dto.id,
+    name: dto.name,
+    type: dto.sourceNoteId !== null ? "笔记" : (dto.name.split(".").pop()?.toUpperCase() ?? "文件"),
+    fromNote: dto.sourceNoteId !== null,
+    size: formatSize(dto.sizeBytes),
+    updated: formatDay(dto.updatedAt),
+    status: statusLabels[dto.status],
+    errorMessage: dto.errorMessage,
+    qualityNote,
+    canRecheck: canRecheck(dto.mimeType),
+  };
+};
 
 // 后端暂无封面字段，封面按 id 轮换
 const toKnowledgeBase = (dto: KnowledgeBaseDto): KnowledgeBase => ({
@@ -183,10 +193,10 @@ export function KnowledgePage() {
     }
   };
 
-  // 重试后状态回到等待处理，上面的轮询会自动恢复
-  const retryDocumentAction = async (document: KnowledgeDocument) => {
+  // 重试后状态回到等待处理，上面的轮询会自动恢复；mode=ocr 用于「解析质量差，换 OCR 再读一遍」
+  const retryDocumentAction = async (document: KnowledgeDocument, mode?: "ocr") => {
     try {
-      replaceDocument(await retryDocument(document.id));
+      replaceDocument(await retryDocument(document.id, mode));
       setError("");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "重试失败");
@@ -224,7 +234,7 @@ export function KnowledgePage() {
         <section className="knowledge-detail-section">
           <header className="knowledge-detail-head"><div className="knowledge-detail-title"><span className={`knowledge-cover large ${selectedBase.cover}`}><LibraryBig size={23} /></span><div><h3>{selectedBase.name}</h3><p>{selectedBase.description}</p></div></div><button type="button" className="detail-more" aria-label="编辑知识库" title="编辑知识库" onClick={() => openEdit(selectedBase)}><Pencil size={17} /></button></header>
           <div className="document-toolbar"><div><strong>资料</strong><span>{selectedBase.documents} 个文档</span></div><label className="document-search"><Search size={14} /><input value={documentQuery} onChange={(event) => setDocumentQuery(event.target.value)} placeholder="搜索文档" aria-label="搜索文档" /></label><label className="upload-button"><FileUp size={16} /> 上传资料<input type="file" accept=".pdf,.docx,.png,.jpg,.jpeg,.webp,.txt,.md,image/png,image/jpeg,image/webp,text/plain,application/pdf,text/markdown" onChange={(event) => { const file = event.target.files?.[0]; if (file) addDocument(selectedBase, file); event.currentTarget.value = ""; }} /></label></div>
-          {visibleDocuments.length > 0 ? <div className="document-list">{shownDocuments.map(toDocument).map((document) => <article className="document-row" key={document.id}><span className={`file-type ${document.type.toLowerCase()}`}>{document.type}</span><div className={`document-copy${document.status === "完成" ? " is-clickable" : ""}`} onClick={() => document.status === "完成" && openReader(document.id)}><strong>{document.name}</strong><small title={document.status === "处理失败" ? (document.errorMessage ?? undefined) : undefined}>{document.status === "处理失败" && document.errorMessage ? document.errorMessage : `${document.size} · 更新于 ${document.updated}`}</small></div><DocumentStatus status={document.status} /><div className="document-actions">{document.status === "处理失败" && <button type="button" className="document-more" aria-label={`重试 ${document.name}`} title="重试" onClick={() => retryDocumentAction(document)}><RotateCw size={16} /></button>}{!document.fromNote && <button type="button" className="document-more" aria-label={`重命名 ${document.name}`} title="重命名" onClick={() => renameDocumentAction(document)}><Pencil size={16} /></button>}<button type="button" className="document-more" aria-label={`删除 ${document.name}`} onClick={() => removeDocument(selectedBase, document)}><Trash2 size={17} /></button></div></article>)}{shownDocuments.length === 0 && <p className="documents-no-result">没有匹配的文档</p>}</div> : <div className="documents-empty"><span><Upload size={21} /></span><h3>还没有资料</h3><p>上传 PDF、Word（.docx）、图片（OCR 识别文字）、Markdown 或 TXT 文件，开始构建可检索的知识库。</p><label className="upload-button secondary"><FileUp size={16} /> 上传第一份资料<input type="file" accept=".pdf,.docx,.png,.jpg,.jpeg,.webp,.txt,.md,image/png,image/jpeg,image/webp,text/plain,application/pdf,text/markdown" onChange={(event) => { const file = event.target.files?.[0]; if (file) addDocument(selectedBase, file); event.currentTarget.value = ""; }} /></label></div>}
+          {visibleDocuments.length > 0 ? <div className="document-list">{shownDocuments.map(toDocument).map((document) => <article className="document-row" key={document.id}><span className={`file-type ${document.type.toLowerCase()}`}>{document.type}</span><div className={`document-copy${document.status === "完成" ? " is-clickable" : ""}`} onClick={() => document.status === "完成" && openReader(document.id)}><strong>{document.name}</strong><small title={document.status === "处理失败" ? (document.errorMessage ?? undefined) : undefined}>{document.status === "处理失败" && document.errorMessage ? document.errorMessage : `${document.size} · 更新于 ${document.updated}`}</small>{document.qualityNote && <span className="document-quality" title={document.qualityNote}><TriangleAlert size={12} />{document.qualityNote}</span>}</div><DocumentStatus status={document.status} /><div className="document-actions">{document.status === "处理失败" && <button type="button" className="document-more" aria-label={`重试 ${document.name}`} title="重试" onClick={() => retryDocumentAction(document)}><RotateCw size={16} /></button>}{document.status === "完成" && document.qualityNote && document.canRecheck && <button type="button" className="document-more" aria-label={`用 OCR 重新解析 ${document.name}`} title="用 OCR 重新解析" onClick={() => retryDocumentAction(document, "ocr")}><ScanText size={16} /></button>}{!document.fromNote && <button type="button" className="document-more" aria-label={`重命名 ${document.name}`} title="重命名" onClick={() => renameDocumentAction(document)}><Pencil size={16} /></button>}<button type="button" className="document-more" aria-label={`删除 ${document.name}`} onClick={() => removeDocument(selectedBase, document)}><Trash2 size={17} /></button></div></article>)}{shownDocuments.length === 0 && <p className="documents-no-result">没有匹配的文档</p>}</div> : <div className="documents-empty"><span><Upload size={21} /></span><h3>还没有资料</h3><p>上传 PDF、Word（.docx）、图片（OCR 识别文字）、Markdown 或 TXT 文件，开始构建可检索的知识库。</p><label className="upload-button secondary"><FileUp size={16} /> 上传第一份资料<input type="file" accept=".pdf,.docx,.png,.jpg,.jpeg,.webp,.txt,.md,image/png,image/jpeg,image/webp,text/plain,application/pdf,text/markdown" onChange={(event) => { const file = event.target.files?.[0]; if (file) addDocument(selectedBase, file); event.currentTarget.value = ""; }} /></label></div>}
           <div className="processing-note"><Sparkles size={15} /><span>文件上传后会自动解析、分段并建立检索索引。处理完成后即可用于 AI 对话。</span></div>
         </section>
         ) : (

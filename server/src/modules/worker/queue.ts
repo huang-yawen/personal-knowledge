@@ -9,6 +9,7 @@ import { deleteVectors, upsertPoints } from "../rag/qdrant";
 import { CHUNKER_VERSION, chunkPages } from "./chunk";
 import { runAsUser } from "../auth/context";
 import { parseFile } from "./parse";
+import { assessQuality, needsReview } from "./quality";
 import { summarizeDocument } from "./summary";
 
 const INSERT_BATCH = 500;
@@ -43,7 +44,7 @@ const embedChunks = async (id: number, userId: number, knowledgeBaseId: number) 
 // 解析 → 分块 → 写入 sections / document_chunks → 向量化写入 Qdrant，全部成功后状态为 done
 export const processDocument = async (id: number, options: { summarize?: boolean; activity?: boolean } = {}) => {
   const [rows] = await pool.query<RowDataPacket[]>(
-    "SELECT user_id, knowledge_base_id, stored_path, mime_type, original_name FROM documents WHERE id = ?",
+    "SELECT user_id, knowledge_base_id, stored_path, mime_type, original_name, force_ocr FROM documents WHERE id = ?",
     [id],
   );
   const doc = rows[0];
@@ -52,13 +53,15 @@ export const processDocument = async (id: number, options: { summarize?: boolean
   try {
     await setStatus(id, "parsing");
     // OCR 要按用户记账和判断额度，所以放进用户上下文里解析
-    const pages = await runAsUser(doc.user_id as number, () =>
-      parseFile(path.join(config.uploadDir, doc.stored_path), doc.mime_type),
+    const { pages, ocrUsed } = await runAsUser(doc.user_id as number, () =>
+      parseFile(path.join(config.uploadDir, doc.stored_path), doc.mime_type, { forceOcr: Boolean(doc.force_ocr) }),
     );
 
     // 按标题/页切父段，再切子块；子块用于检索，父段用于给模型补上下文
     const { sections, chunks } = chunkPages(pages);
     if (chunks.length === 0) throw new Error("未提取到文本，可能是扫描版 PDF 或空文件");
+    // 解析质量：几乎没字、每页字太少、乱码多都会标出来，让用户在列表里就知道这份资料没读好
+    const quality = assessQuality(pages, { ocrUsed });
 
     // 先清掉旧分块和旧父段再写入，重复处理同一文档不会产生重复数据
     const conn = await pool.getConnection();
@@ -94,10 +97,10 @@ export const processDocument = async (id: number, options: { summarize?: boolean
           [values.slice(i, i + INSERT_BATCH)],
         );
       }
-      await conn.query("UPDATE documents SET status = 'embedding', error_message = NULL, chunker_version = ? WHERE id = ?", [
-        CHUNKER_VERSION,
-        id,
-      ]);
+      await conn.query(
+        "UPDATE documents SET status = 'embedding', error_message = NULL, chunker_version = ?, parse_quality = ?, needs_review = ?, force_ocr = 0 WHERE id = ?",
+        [CHUNKER_VERSION, JSON.stringify(quality), needsReview(quality) ? 1 : 0, id],
+      );
       await conn.commit();
     } catch (error) {
       await conn.rollback();

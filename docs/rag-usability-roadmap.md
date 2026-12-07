@@ -302,6 +302,8 @@ type ChatEvent =
 - 文档列表对低质量文档显示"解析质量较低，建议重新解析"，并提供"用 OCR 重新解析"按钮（复用 retry，增加 `mode=ocr`）；
 - 验收：扫描件/表格件能被标记；失败原因可执行（不是"处理失败"四个字）。
 
+> 进度：2026-12-07，完成。解析后算 `parse_quality` 快照（chars / charsPerPage / 乱码占比 / tableRows / headings / ocrUsed）并写 `needs_review`，迁移 022 同时加了 `force_ocr`。文档列表对需要复核的文档显示一条黄色提示（取第一条 issue，例如"平均每页只有 20 字，可能是扫描件或双栏排版"）和「用 OCR 重新解析」按钮；`retry` 增加 `mode=ocr`，仅 PDF / 图片可用，已完成的文档也允许，`force_ocr` 落库、成功后清零，普通 `retry` 仍只对失败文档开放。质量判定刻意只做能算准的指标（不猜"解析得对不对"）：全文 < 60 字、每页 < 100 字、乱码 > 3% 判 bad；走过 OCR、每页 100~200 字判 warn。迁移前已解析的老文档 `parse_quality` 为 null，重传或 `npm run rechunk` 才会补齐。
+
 ### 3.2 DOCX / PDF 的结构化解析
 
 **DOCX**：现在 `mammoth.extractRawText` 只取纯文本，标题、表格、列表全丢。改成 `mammoth.convertToHtml` → `turndown` + `turndown-plugin-gfm` 转 Markdown，再走结构化切片。
