@@ -80,7 +80,15 @@ const streamAnswer = async (
     if (!line.startsWith("data:")) return;
     const payload = line.slice(5).trim();
     if (!payload || payload === "[DONE]") return;
-    const data = JSON.parse(payload) as { choices?: { delta?: { content?: string | null } }[]; usage?: Usage };
+    // 模型偶发返回非 JSON 行（代理注入的错误页、连接中途截断、上游夹带的注释等）。
+    // 裸 JSON.parse 抛错会打断整个 for 循环、让整条回答失败；跳过这一行继续读即可。
+    let data: { choices?: { delta?: { content?: string | null } }[]; usage?: Usage };
+    try {
+      data = JSON.parse(payload);
+    } catch {
+      console.error("模型流返回了非 JSON 行，已跳过", payload.slice(0, 200));
+      return;
+    }
     const text = data.choices?.[0]?.delta?.content;
     if (text) onDelta(text);
     if (data.usage) usage = data.usage;
@@ -160,7 +168,8 @@ const writeEvent = (res: Response, event: object) => {
 
 export const chatRouter = Router();
 
-// 事件依次为 conversation → delta（文字片段，多次）→ sources（回答里实际引用的来源）→ followups → done；出错时发送 error
+// 事件依次为 conversation → delta（文字片段，多次）→ sources（回答里实际引用的来源）→ saved → done → followups；出错时发送 error。
+// done 必须在 followups 之前：追问建议是一次额外的模型调用（最长 15s），不能让它拖住「回答已完成」的信号
 chatRouter.post("/", async (req, res) => {
   // 提前取一次：响应结束后刷新摘要时已经不在请求上下文里了
   const userId = currentUserId();
@@ -361,7 +370,10 @@ chatRouter.post("/", async (req, res) => {
       // 告诉前端这条回答的消息 id 和检索诊断，点踩时用它关联反馈
       writeEvent(res, { type: "saved", messageId, retrievalMeta });
     }
-    // 追问建议不入库，仅随本次回答展示
+    // 先发 done：回答正文、来源、消息 id 都已经就绪，没必要等追问建议（一次额外的模型调用）
+    // 才告诉前端「本轮结束」。前端收到 done 立刻收起「正在生成」并刷新对话列表。
+    writeEvent(res, { type: "done", usage });
+    // 追问建议不入库，仅随本次回答展示；放在 done 之后，生成慢也不影响主回答的完成感
     if (answer && !controller.signal.aborted) {
       const followupStartedAt = Date.now();
       const followups = await generateFollowups(question, answer, controller.signal);
@@ -369,7 +381,6 @@ chatRouter.post("/", async (req, res) => {
       recordUsage("followup", followups.tokens);
       if (followups.items.length > 0) writeEvent(res, { type: "followups", items: followups.items });
     }
-    writeEvent(res, { type: "done", usage });
   } catch (error) {
     if (!controller.signal.aborted) {
       console.error("问答失败", error);

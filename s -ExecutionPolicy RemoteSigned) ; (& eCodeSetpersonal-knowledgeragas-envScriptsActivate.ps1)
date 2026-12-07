@@ -1,0 +1,80 @@
+warning: in the working copy of 'src/MyRuntimeProvider.tsx', LF will be replaced by CRLF the next time Git touches it
+[1mdiff --git a/server/src/config.ts b/server/src/config.ts[m
+[1mindex 68a2ceb..7b2ea40 100644[m
+[1m--- a/server/src/config.ts[m
+[1m+++ b/server/src/config.ts[m
+[36m@@ -92,7 +92,8 @@[m [mexport const config = {[m
+     // 精排分数阈值：rerank 分数可能是 logit（有正有负、无上界），所以不能用限制 0~1 的 ratioEnv。[m
+     // 未设置表示不过滤，建议先用影子模式看真实分布再定[m
+     minScore: optionalNumberEnv("RERANK_MIN_SCORE"),[m
+[31m-    timeoutMs: numberEnv("RERANK_TIMEOUT_MS", 5000),[m
+[32m+[m[32m    // 精排超时：实测单次 0.4~0.9s，给到 2s 足够；超时即退回向量顺序，别让用户干等[m
+[32m+[m[32m    timeoutMs: numberEnv("RERANK_TIMEOUT_MS", 2000),[m
+   },[m
+   chat: {[m
+     maxHistoryMessages: 10,[m
+[1mdiff --git a/server/src/modules/chat/routes.ts b/server/src/modules/chat/routes.ts[m
+[1mindex 9d823e7..8c5f42d 100644[m
+[1m--- a/server/src/modules/chat/routes.ts[m
+[1m+++ b/server/src/modules/chat/routes.ts[m
+[36m@@ -80,7 +80,15 @@[m [mconst streamAnswer = async ([m
+     if (!line.startsWith("data:")) return;[m
+     const payload = line.slice(5).trim();[m
+     if (!payload || payload === "[DONE]") return;[m
+[31m-    const data = JSON.parse(payload) as { choices?: { delta?: { content?: string | null } }[]; usage?: Usage };[m
+[32m+[m[32m    // 模型偶发返回非 JSON 行（代理注入的错误页、连接中途截断、上游夹带的注释等）。[m
+[32m+[m[32m    // 裸 JSON.parse 抛错会打断整个 for 循环、让整条回答失败；跳过这一行继续读即可。[m
+[32m+[m[32m    let data: { choices?: { delta?: { content?: string | null } }[]; usage?: Usage };[m
+[32m+[m[32m    try {[m
+[32m+[m[32m      data = JSON.parse(payload);[m
+[32m+[m[32m    } catch {[m
+[32m+[m[32m      console.error("模型流返回了非 JSON 行，已跳过", payload.slice(0, 200));[m
+[32m+[m[32m      return;[m
+[32m+[m[32m    }[m
+     const text = data.choices?.[0]?.delta?.content;[m
+     if (text) onDelta(text);[m
+     if (data.usage) usage = data.usage;[m
+[36m@@ -160,7 +168,8 @@[m [mconst writeEvent = (res: Response, event: object) => {[m
+ [m
+ export const chatRouter = Router();[m
+ [m
+[31m-// 事件依次为 conversation → delta（文字片段，多次）→ sources（回答里实际引用的来源）→ followups → done；出错时发送 error[m
+[32m+[m[32m// 事件依次为 conversation → delta（文字片段，多次）→ sources（回答里实际引用的来源）→ saved → done → followups；出错时发送 error。[m
+[32m+[m[32m// done 必须在 followups 之前：追问建议是一次额外的模型调用（最长 15s），不能让它拖住「回答已完成」的信号[m
+ chatRouter.post("/", async (req, res) => {[m
+   // 提前取一次：响应结束后刷新摘要时已经不在请求上下文里了[m
+   const userId = currentUserId();[m
+[36m@@ -361,7 +370,10 @@[m [mchatRouter.post("/", async (req, res) => {[m
+       // 告诉前端这条回答的消息 id 和检索诊断，点踩时用它关联反馈[m
+       writeEvent(res, { type: "saved", messageId, retrievalMeta });[m
+     }[m
+[31m-    // 追问建议不入库，仅随本次回答展示[m
+[32m+[m[32m    // 先发 done：回答正文、来源、消息 id 都已经就绪，没必要等追问建议（一次额外的模型调用）[m
+[32m+[m[32m    // 才告诉前端「本轮结束」。前端收到 done 立刻收起「正在生成」并刷新对话列表。[m
+[32m+[m[32m    writeEvent(res, { type: "done", usage });[m
+[32m+[m[32m    // 追问建议不入库，仅随本次回答展示；放在 done 之后，生成慢也不影响主回答的完成感[m
+     if (answer && !controller.signal.aborted) {[m
+       const followupStartedAt = Date.now();[m
+       const followups = await generateFollowups(question, answer, controller.signal);[m
+[36m@@ -369,7 +381,6 @@[m [mchatRouter.post("/", async (req, res) => {[m
+       recordUsage("followup", followups.tokens);[m
+       if (followups.items.length > 0) writeEvent(res, { type: "followups", items: followups.items });[m
+     }[m
+[31m-    writeEvent(res, { type: "done", usage });[m
+   } catch (error) {[m
+     if (!controller.signal.aborted) {[m
+       console.error("问答失败", error);[m
+[1mdiff --git a/src/MyRuntimeProvider.tsx b/src/MyRuntimeProvider.tsx[m
+[1mindex df2f725..e3dcd52 100644[m
+[1m--- a/src/MyRuntimeProvider.tsx[m
+[1m+++ b/src/MyRuntimeProvider.tsx[m
+[36m@@ -95,6 +95,9 @@[m [mconst chatAdapter: ChatModelAdapter = {[m
+           followups = event.items;[m
+           yield { content: [{ type: "text", text }], metadata: messageMetadata() };[m
+         } else if (event.type === "done") {[m
+[32m+[m[32m          // 回答已完成：立刻收起「正在生成」提示。追问建议在这之后才到达（可能还要几秒），[m
+[32m+[m[32m          // 不能让它拖着阶段提示一直转；后续的 followups 事件只更新消息 metadata，不影响阶段。[m
+[32m+[m[32m          if (isCurrentThread()) setStage(null);[m
+           // 刷新列表，让新对话出现、标题和排序更新[m
+           useChatStore.getState().loadConversations().catch(console.error);[m
+         } else if (event.type === "error") throw new Error(event.message);[m

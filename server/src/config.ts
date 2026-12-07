@@ -92,7 +92,8 @@ export const config = {
     // 精排分数阈值：rerank 分数可能是 logit（有正有负、无上界），所以不能用限制 0~1 的 ratioEnv。
     // 未设置表示不过滤，建议先用影子模式看真实分布再定
     minScore: optionalNumberEnv("RERANK_MIN_SCORE"),
-    timeoutMs: numberEnv("RERANK_TIMEOUT_MS", 5000),
+    // 精排超时：实测单次 0.4~0.9s，给到 2s 足够；超时即退回向量顺序，别让用户干等
+    timeoutMs: numberEnv("RERANK_TIMEOUT_MS", 2000),
   },
   chat: {
     maxHistoryMessages: 10,

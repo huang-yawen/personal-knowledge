@@ -30,6 +30,7 @@
     RAGAS_EMBEDDING_API_KEY / RAGAS_EMBEDDING_BASE_URL / RAGAS_EMBEDDING_MODEL
                                   向量模型（answer_relevancy / answer_correctness 要用），
                                   默认沿用项目 embedding 配置（硅基流动 bge-m3）
+    RAGAS_COLLECT_CONCURRENCY     采集阶段同时提问的条数，默认 4
     RAGAS_CASE_CONCURRENCY        同时打分的用例数，默认 2
     RAGAS_METRIC_CONCURRENCY      同一用例内同时跑的指标数，默认 3
     RAGAS_CACHE                   0 关闭裁判应答缓存，默认开启（server/eval/.ragas_cache）
@@ -548,54 +549,95 @@ def load_cases(limit: int | None = None, types: list[str] | None = None, ids: li
 async def collect(backend: Backend, cases: list[Case], settings: Settings) -> None:
     total = len(cases)
     started = time.monotonic()
-    infra_failures = 0
-    done = 0
     cases_by_id = {case.id: case for case in cases}
-    for index, case in enumerate(cases, 1):
+
+    # 并发提问：后端每条都是完整的 SSE 生成，串行跑 80 条就是一两个小时。
+    # followup 只依赖上一题的 question 原文（来自 dataset.json 的静态文本），
+    # 不等上一题的回答，所以并发是安全的。默认 4，太小没收益，太大容易撞限流。
+    concurrency = env_int("RAGAS_COLLECT_CONCURRENCY", 4)
+    sem = asyncio.Semaphore(concurrency)
+
+    fatal = asyncio.Event()          # 一旦 set，停止派发新任务
+    fatal_errors: list[BaseException] = []
+    lock = asyncio.Lock()            # 保护 state / 打印 / fatal_errors
+    state = {"done": 0, "infra": 0}  # done 只统计成功；infra 是连续底层故障数
+
+    async def handle(index: int, case: Case) -> None:
+        if fatal.is_set():
+            return
+
         # followup 用例：把上一轮问题作为历史消息带上，与线上多轮对话保持一致
         messages: list[dict] = [{"role": "user", "content": case.question}]
         if case.followupOf:
             prev = cases_by_id.get(case.followupOf)
             if prev:
                 messages.insert(0, {"role": "user", "content": prev.question})
-        try:
-            reply = await ask_with_retry(backend, messages)
-        except FatalError:
-            raise
-        except Exception as exc:
-            message = f"{type(exc).__name__}: {exc}"
-            case.error = message[:500]
-            if is_infra_error(message):
-                infra_failures += 1
-                if infra_failures >= 3:
-                    raise FatalError(
-                        f"连续 {infra_failures} 条都是底层故障（{message}）。\n"
-                        "   检索依赖 Qdrant 和 MySQL，请先确认两者都在跑：\n"
-                        "     • Qdrant：curl http://127.0.0.1:6333/collections\n"
-                        "     • 后端健康检查：GET /api/health（db 应为 up）"
-                    ) from exc
-            print(f"[{index:>3}/{total}] {case.id:<4} ✗ {message[:160]}")
-            continue
-        infra_failures = 0
-        case.answer = reply.answer
-        case.ms = reply.ms
-        case.tokens = reply.tokens
-        if reply.retrievalMeta:
-            case.generalKnowledgeCitations = int(reply.retrievalMeta.get("generalKnowledgeCitations", 0) or 0)
-        try:
-            case.contexts = await backend.build_contexts(reply)
-        except Exception as exc:
-            case.error = f"整理上下文失败：{type(exc).__name__}: {exc}"
-        if not case.answer:
-            case.error = case.error or "模型没有返回内容"
-        done += 1
-        elapsed = time.monotonic() - started
-        eta = (elapsed / done) * (total - index)
-        mark = "✓" if case.answer and case.contexts else "!"
-        print(
-            f"[{index:>3}/{total}] {case.id:<4} {mark} 回答 {len(case.answer):>4} 字 · "
-            f"上下文 {len(case.contexts)} 段 · {case.ms / 1000:.1f}s · 剩余约 {eta / 60:.1f} 分钟"
-        )
+
+        async with sem:
+            if fatal.is_set():
+                return
+            try:
+                reply = await ask_with_retry(backend, messages)
+            except FatalError as exc:
+                async with lock:
+                    if not fatal.is_set():
+                        fatal_errors.append(exc)
+                        fatal.set()
+                return
+            except Exception as exc:
+                message = f"{type(exc).__name__}: {exc}"
+                case.error = message[:500]
+                infra = is_infra_error(message)
+                async with lock:
+                    if infra:
+                        state["infra"] += 1
+                        if state["infra"] >= 3 and not fatal.is_set():
+                            fatal_errors.append(
+                                FatalError(
+                                    f"累计 {state['infra']} 条底层故障（{message}）。\n"
+                                    "   检索依赖 Qdrant 和 MySQL，请先确认两者都在跑：\n"
+                                    "     • Qdrant：curl http://127.0.0.1:6333/collections\n"
+                                    "     • 后端健康检查：GET /api/health（db 应为 up）"
+                                )
+                            )
+                            fatal.set()
+                print(f"[{index:>3}/{total}] {case.id:<4} ✗ {message[:160]}")
+                return
+
+            case.answer = reply.answer
+            case.ms = reply.ms
+            case.tokens = reply.tokens
+            if reply.retrievalMeta:
+                case.generalKnowledgeCitations = int(reply.retrievalMeta.get("generalKnowledgeCitations", 0) or 0)
+            try:
+                case.contexts = await backend.build_contexts(reply)
+            except Exception as exc:
+                case.error = f"整理上下文失败：{type(exc).__name__}: {exc}"
+            if not case.answer:
+                case.error = case.error or "模型没有返回内容"
+
+            async with lock:
+                state["done"] += 1
+                state["infra"] = 0
+                done = state["done"]
+                elapsed = time.monotonic() - started
+                eta = (elapsed / done) * (total - done)
+                mark = "✓" if case.answer and case.contexts else "!"
+                print(
+                    f"[{index:>3}/{total}] {case.id:<4} {mark} 回答 {len(case.answer):>4} 字 · "
+                    f"上下文 {len(case.contexts)} 段 · {case.ms / 1000:.1f}s · 剩余约 {eta / 60:.1f} 分钟"
+                )
+
+    tasks = [asyncio.create_task(handle(i, case)) for i, case in enumerate(cases, 1)]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+
+    if fatal_errors:
+        raise fatal_errors[0]
 
 
 # ==================== 打分 ====================

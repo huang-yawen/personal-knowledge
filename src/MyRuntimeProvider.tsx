@@ -95,6 +95,9 @@ const chatAdapter: ChatModelAdapter = {
           followups = event.items;
           yield { content: [{ type: "text", text }], metadata: messageMetadata() };
         } else if (event.type === "done") {
+          // 回答已完成：立刻收起「正在生成」提示。追问建议在这之后才到达（可能还要几秒），
+          // 不能让它拖着阶段提示一直转；后续的 followups 事件只更新消息 metadata，不影响阶段。
+          if (isCurrentThread()) setStage(null);
           // 刷新列表，让新对话出现、标题和排序更新
           useChatStore.getState().loadConversations().catch(console.error);
         } else if (event.type === "error") throw new Error(event.message);
