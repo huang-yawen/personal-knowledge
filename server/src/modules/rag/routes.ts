@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { parseOptionalId, retrieveChunks } from "./retrieve";
+import { parseRetrievalFilters } from "./filters";
 
 export const ragRouter = Router();
 
@@ -8,6 +9,8 @@ ragRouter.post("/search", async (req, res) => {
   const body = (typeof req.body === "object" && req.body !== null ? req.body : {}) as Record<string, unknown>;
   const query = typeof body.query === "string" ? body.query.trim() : "";
   const knowledgeBaseId = parseOptionalId(body.knowledgeBaseId);
+  // 元数据范围过滤：和问答接口同一套规则，方便在这里直接验证过滤效果
+  const filters = parseRetrievalFilters(body.filters);
   const limit = body.limit === undefined ? undefined : Number(body.limit);
   // 相似度下限：不传则用配置值；传 0 可以关掉过滤，看到完整的分数分布，便于标定
   const minScore = body.minScore === undefined ? undefined : Number(body.minScore);
@@ -22,6 +25,10 @@ ragRouter.post("/search", async (req, res) => {
   }
   if (knowledgeBaseId === "invalid") {
     res.status(400).json({ error: "知识库范围不正确" });
+    return;
+  }
+  if (filters === "invalid") {
+    res.status(400).json({ error: "筛选条件不正确（标签最多 8 个，日期格式为 YYYY-MM-DD）" });
     return;
   }
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 20)) {
@@ -43,6 +50,7 @@ ragRouter.post("/search", async (req, res) => {
   res.json(
     await retrieveChunks(query, {
       knowledgeBaseIds: knowledgeBaseId === undefined ? undefined : [knowledgeBaseId],
+      filters,
       limit,
       minScore,
       rerank,

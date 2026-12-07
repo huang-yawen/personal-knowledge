@@ -5,7 +5,8 @@ import { config } from "../../config";
 import { pool } from "../../db";
 import { recordActivity } from "../activity/repository";
 import { embedTexts } from "../rag/embedding";
-import { deleteVectors, upsertPoints } from "../rag/qdrant";
+import { deleteVectors, upsertPoints, type ChunkPayloadMeta } from "../rag/qdrant";
+import { payloadMetadataFromRow } from "../document/metadata";
 import { CHUNKER_VERSION, chunkPages } from "./chunk";
 import { runAsUser } from "../auth/context";
 import { parseFile } from "./parse";
@@ -19,7 +20,7 @@ let running = false;
 const setStatus = (id: number, status: string) => pool.query("UPDATE documents SET status = ? WHERE id = ?", [status, id]);
 
 // 为文档的所有分块生成向量并写入 Qdrant；先清掉该文档可能残留的旧向量，重复处理不会产生重复数据
-const embedChunks = async (id: number, userId: number, knowledgeBaseId: number) => {
+const embedChunks = async (id: number, userId: number, knowledgeBaseId: number, meta: ChunkPayloadMeta) => {
   const [chunks] = await pool.query<RowDataPacket[]>(
     "SELECT id, content, page_number, vector_point_id FROM document_chunks WHERE document_id = ? ORDER BY chunk_index",
     [id],
@@ -36,6 +37,8 @@ const embedChunks = async (id: number, userId: number, knowledgeBaseId: number) 
         document_id: id,
         chunk_id: chunk.id as number,
         page_number: chunk.page_number as number | null,
+        // 元数据副本：检索时要能在 Qdrant 里直接按标签 / 日期过滤
+        ...meta,
       },
     })),
   );
@@ -44,7 +47,9 @@ const embedChunks = async (id: number, userId: number, knowledgeBaseId: number) 
 // 解析 → 分块 → 写入 sections / document_chunks → 向量化写入 Qdrant，全部成功后状态为 done
 export const processDocument = async (id: number, options: { summarize?: boolean; activity?: boolean } = {}) => {
   const [rows] = await pool.query<RowDataPacket[]>(
-    "SELECT user_id, knowledge_base_id, stored_path, mime_type, original_name, force_ocr FROM documents WHERE id = ?",
+    `SELECT user_id, knowledge_base_id, stored_path, mime_type, original_name, force_ocr,
+            tags, doc_type, DATE_FORMAT(effective_at, '%Y-%m-%d') AS effective_at
+     FROM documents WHERE id = ?`,
     [id],
   );
   const doc = rows[0];
@@ -110,7 +115,7 @@ export const processDocument = async (id: number, options: { summarize?: boolean
     }
 
     try {
-      await embedChunks(id, doc.user_id, doc.knowledge_base_id);
+      await embedChunks(id, doc.user_id, doc.knowledge_base_id, payloadMetadataFromRow(doc));
     } catch (error) {
       throw new Error(`向量化失败：${error instanceof Error ? error.message : String(error)}`);
     }

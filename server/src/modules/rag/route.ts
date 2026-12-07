@@ -1,5 +1,6 @@
 import { searchByBooleanQuery, toBooleanQuery } from "./keyword";
 import type { KeywordHit } from "./keyword";
+import type { RetrievalFilters } from "./filters";
 
 /**
  * 判断查询是否为「字面型」：包含型号、错误码、人名、代码标识符、引号短语这类
@@ -86,7 +87,7 @@ const escapeBoolean = (s: string) => s.replace(/[+<>()~*\"@\\]/g, " ").replace(/
 
 export const searchLiteralChunks = async (
   query: string,
-  options: { knowledgeBaseIds?: number[]; limit?: number } = {},
+  options: { knowledgeBaseIds?: number[]; limit?: number; filters?: RetrievalFilters } = {},
 ): Promise<KeywordHit[]> => searchByBooleanQuery(buildLiteralQuery(query), options);
 
 

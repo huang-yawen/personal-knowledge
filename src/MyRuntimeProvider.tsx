@@ -37,7 +37,8 @@ const feedbackAdapter: FeedbackAdapter = {
 // 调用后端 /api/chat：先收到对话 id 和引用来源，再逐段收到回答文字
 const chatAdapter: ChatModelAdapter = {
   async *run({ messages, abortSignal }) {
-    const { knowledgeBaseIds, conversationId, threadKey, setSources, setStage, setConversationId } = useChatStore.getState();
+    const { knowledgeBaseIds, filters, conversationId, threadKey, setSources, setStage, setConversationId } =
+      useChatStore.getState();
     // 回答期间用户可能切换了对话，旧回答不能再写入新对话的状态
     const isCurrentThread = () => useChatStore.getState().threadKey === threadKey;
     setSources([]);
@@ -71,7 +72,7 @@ const chatAdapter: ChatModelAdapter = {
       },
     });
     try {
-      for await (const event of streamChat(history, knowledgeBaseIds, conversationId, abortSignal)) {
+      for await (const event of streamChat(history, knowledgeBaseIds, conversationId, filters, abortSignal)) {
         if (event.type === "conversation") {
           if (isCurrentThread()) setConversationId(event.id);
         } else if (event.type === "stage") {

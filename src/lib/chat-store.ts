@@ -2,9 +2,11 @@ import { create } from "zustand";
 import type { ThreadMessageLike } from "@assistant-ui/react";
 import {
   deleteConversation,
+  emptyChatFilters,
   getConversation,
   listConversations,
   updateConversation,
+  type ChatFilters,
   type ChatSource,
   type ChatStageName,
   type ConversationDto,
@@ -16,6 +18,8 @@ export type ChatStage = { name: ChatStageName; hits?: number };
 type ChatState = {
   // 提问的知识库范围，空数组表示全部知识库
   knowledgeBaseIds: number[];
+  // 知识库之上的元数据筛选（标签 / 类型 / 生效日期），与知识库范围一起决定检索范围
+  filters: ChatFilters;
   // 当前对话最近一次回答的引用来源，由问答适配器写入、右侧面板读取
   sources: ChatSource[];
   // 当前回答所处的阶段，null 表示空闲
@@ -34,6 +38,7 @@ type ChatState = {
   pendingQuestion: string | null;
   setPendingQuestion: (question: string | null) => void;
   setKnowledgeBaseIds: (ids: number[]) => void;
+  setFilters: (filters: ChatFilters) => void;
   setSources: (sources: ChatSource[]) => void;
   setConversationId: (id: number) => void;
   setConversationFilter: (query: string, showArchived: boolean) => Promise<void>;
@@ -46,6 +51,7 @@ type ChatState = {
 
 export const useChatStore = create<ChatState>()((set, get) => ({
   knowledgeBaseIds: [],
+  filters: emptyChatFilters(),
   pendingQuestion: null,
   sources: [],
   stage: null,
@@ -57,6 +63,7 @@ export const useChatStore = create<ChatState>()((set, get) => ({
   initialMessages: [],
   setPendingQuestion: (pendingQuestion) => set({ pendingQuestion }),
   setKnowledgeBaseIds: (knowledgeBaseIds) => set({ knowledgeBaseIds }),
+  setFilters: (filters) => set({ filters }),
   setSources: (sources) => set({ sources }),
   setStage: (stage) => set({ stage }),
   setConversationId: (conversationId) => set({ conversationId }),

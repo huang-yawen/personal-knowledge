@@ -1,13 +1,18 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, LibraryBig, Sparkles, ShieldCheck } from "lucide-react";
+import { ChevronDown, LibraryBig, SlidersHorizontal, Sparkles, ShieldCheck } from "lucide-react";
 import { useAui } from "@assistant-ui/react";
 import { Thread } from "@/components/assistant-ui/elements/thread.aui";
 import { FeedbackDialog } from "@/components/FeedbackDialog";
 import { FeedbackNotice } from "@/components/FeedbackNotice";
 import {
+  DOCUMENT_TYPES,
+  countChatFilters,
+  emptyChatFilters,
   getSettings,
+  listDocumentTags,
   listKnowledgeBases,
   saveSettings,
+  type DocumentTagDto,
   type KnowledgeBaseDto,
   type SettingsDto,
 } from "@/lib/api";
@@ -17,14 +22,17 @@ import { useEscapeKey } from "@/hooks/use-escape-key";
 
 export function ChatPage() {
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBaseDto[]>([]);
+  const [tagOptions, setTagOptions] = useState<DocumentTagDto[]>([]);
   const [settings, setSettings] = useState<SettingsDto | null>(null);
   const [isScopeOpen, setIsScopeOpen] = useState(false);
-  const { knowledgeBaseIds, setKnowledgeBaseIds, threadKey, initialMessages } = useChatStore();
+  const [isFilterOpen, setIsFilterOpen] = useState(false);
+  const { knowledgeBaseIds, setKnowledgeBaseIds, filters, setFilters, threadKey, initialMessages } = useChatStore();
 
   useEffect(() => {
     Promise.all([
       listKnowledgeBases().then(setKnowledgeBases).catch(console.error),
       getSettings().then(setSettings).catch(console.error),
+      listDocumentTags().then(setTagOptions).catch(console.error),
     ]);
   }, []);
 
@@ -35,11 +43,28 @@ export function ChatPage() {
       : knowledgeBaseIds.length === 1
         ? (knowledgeBases.find((base) => base.id === knowledgeBaseIds[0])?.name ?? "1 个知识库")
         : `${knowledgeBaseIds.length} 个知识库`;
+  const filterCount = countChatFilters(filters);
 
   useEscapeKey(isScopeOpen, () => setIsScopeOpen(false));
+  useEscapeKey(isFilterOpen, () => setIsFilterOpen(false));
 
   const toggleBase = (id: number) =>
     setKnowledgeBaseIds(knowledgeBaseIds.includes(id) ? knowledgeBaseIds.filter((item) => item !== id) : [...knowledgeBaseIds, id]);
+
+  // 标签和类型都是多选「或」：选了「财报」和「合同」，两类的资料都会进检索范围
+  const toggleTag = (tag: string) =>
+    setFilters({
+      ...filters,
+      tags: filters.tags.includes(tag) ? filters.tags.filter((item) => item !== tag) : [...filters.tags, tag],
+    });
+
+  const toggleDocType = (type: string) =>
+    setFilters({
+      ...filters,
+      docTypes: filters.docTypes.includes(type)
+        ? filters.docTypes.filter((item) => item !== type)
+        : [...filters.docTypes, type],
+    });
 
   const toggleStrictMode = async () => {
     if (!settings) return;
@@ -52,7 +77,7 @@ export function ChatPage() {
     <div className="chat-page">
       <div className="chat-toolbar">
         <div className="scope-picker">
-          <button className="library-selector" type="button" aria-haspopup="true" aria-expanded={isScopeOpen} onClick={() => setIsScopeOpen((open) => !open)}>
+          <button className="library-selector" type="button" aria-haspopup="true" aria-expanded={isScopeOpen} onClick={() => { setIsScopeOpen((open) => !open); setIsFilterOpen(false); }}>
             <LibraryBig size={16} />
             <span>{scopeLabel}</span>
             <ChevronDown size={15} />
@@ -75,12 +100,94 @@ export function ChatPage() {
             </>
           )}
         </div>
+        {/* 元数据筛选：在知识库之上再限定「只看打了这些标签 / 这段日期」的资料 */}
+        <div className="filter-picker">
+          <button
+            type="button"
+            className={`filter-toggle ${filterCount > 0 ? "active" : ""}`}
+            aria-haspopup="true"
+            aria-expanded={isFilterOpen}
+            aria-label={`按标签、类型或日期筛选检索范围${filterCount > 0 ? `（已选 ${filterCount} 项）` : ""}`}
+            onClick={() => { setIsFilterOpen((open) => !open); setIsScopeOpen(false); }}
+            title="按标签、类型或生效日期限定检索范围"
+          >
+            <SlidersHorizontal size={14} />
+            <span>筛选{filterCount > 0 ? ` · ${filterCount}` : ""}</span>
+          </button>
+          {isFilterOpen && (
+            <>
+              <button className="scope-backdrop" type="button" aria-label="关闭筛选" onClick={() => setIsFilterOpen(false)} />
+              <div className="filter-menu" role="group" aria-label="检索范围筛选">
+                <p className="filter-menu-title">标签<small>命中任意一个</small></p>
+                {tagOptions.length === 0 ? (
+                  <p className="filter-menu-empty">还没有资料打过标签，可以到「我的知识库」给资料加上</p>
+                ) : (
+                  <div className="filter-chips">
+                    {tagOptions.map((option) => (
+                      <button
+                        key={option.tag}
+                        type="button"
+                        className={`filter-chip${filters.tags.includes(option.tag) ? " selected" : ""}`}
+                        aria-pressed={filters.tags.includes(option.tag)}
+                        onClick={() => toggleTag(option.tag)}
+                      >
+                        #{option.tag}
+                        <small>{option.count}</small>
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <p className="filter-menu-title">资料类型<small>命中任意一个</small></p>
+                <div className="filter-chips">
+                  {DOCUMENT_TYPES.map((type) => (
+                    <button
+                      key={type}
+                      type="button"
+                      className={`filter-chip${filters.docTypes.includes(type) ? " selected" : ""}`}
+                      aria-pressed={filters.docTypes.includes(type)}
+                      onClick={() => toggleDocType(type)}
+                    >
+                      {type}
+                    </button>
+                  ))}
+                </div>
+                <p className="filter-menu-title">生效日期</p>
+                <div className="filter-range">
+                  <input
+                    type="date"
+                    value={filters.from}
+                    max={filters.to || undefined}
+                    aria-label="生效日期起"
+                    onChange={(event) => setFilters({ ...filters, from: event.target.value })}
+                  />
+                  <span>至</span>
+                  <input
+                    type="date"
+                    value={filters.to}
+                    min={filters.from || undefined}
+                    aria-label="生效日期止"
+                    onChange={(event) => setFilters({ ...filters, to: event.target.value })}
+                  />
+                </div>
+                <div className="filter-menu-footer">
+                  <button type="button" className="filter-clear" onClick={() => setFilters(emptyChatFilters())} disabled={filterCount === 0}>
+                    清除筛选
+                  </button>
+                  <button type="button" className="filter-done" onClick={() => setIsFilterOpen(false)}>
+                    完成
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
         {settings && (
           <button
             type="button"
             className={`strict-toggle ${settings.strictMode ? "active" : ""}`}
             onClick={toggleStrictMode}
             aria-pressed={settings.strictMode}
+            aria-label={`仅资料模式：${settings.strictMode ? "开" : "关"}`}
             title={settings.strictMode ? "关闭仅资料模式" : "开启仅资料模式"}
           >
             <ShieldCheck size={14} />

@@ -7,6 +7,8 @@ vi.mock("@/lib/api", () => ({
   listConversations: vi.fn(),
   updateConversation: vi.fn(),
   deleteConversation: vi.fn(),
+  // store 初始化时要用它生成默认筛选条件，被整体替换后也得给个真实实现
+  emptyChatFilters: () => ({ tags: [], docTypes: [], from: "", to: "" }),
 }));
 
 const api = await import("@/lib/api");

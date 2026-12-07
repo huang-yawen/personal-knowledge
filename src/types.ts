@@ -12,6 +12,10 @@ export type KnowledgeDocument = {
   qualityNote: string | null;
   // 能否「用 OCR 重新解析」（只有 PDF 和图片有意义）
   canRecheck: boolean;
+  // 元数据：检索时可以按标签 / 类型 / 生效日期限定范围
+  tags: string[];
+  docType: string | null;
+  effectiveAt: string | null;
 };
 
 export type KnowledgeBase = {

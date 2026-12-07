@@ -110,6 +110,38 @@ npm run reindex                             # 按数据库中的分块重建 Qdr
 
 被标记的文档在列表里显示提示文案和「用 OCR 重新解析」按钮（`POST /documents/:id/retry` 带 `{"mode":"ocr"}`，落库为 `force_ocr=1`，成功后清零）。只有 PDF 和图片有这个按钮——Word / 文本本来就有文字层，重解析没有意义；已完成的文档可以直接 OCR 重解析，普通 `retry` 仍然只对失败文档开放。迁移 `022_parse_quality.sql` 之前解析的文档 `parse_quality` 为 `null`，列表里不显示提示，需要重新上传或跑 `npm run rechunk` 才会补齐。
 
+### 文档元数据与范围过滤
+
+知识库范围只能回答「在哪些资料里找」，回答不了「只看 2026 年第一季度的财报」。迁移 `023_document_metadata.sql` 给 `documents` 加了四项：
+
+| 字段 | 取值范围 | 用途 |
+| --- | --- | --- |
+| `tags` | 最多 8 个，每个 ≤ 24 字 | 自由分类，检索时命中任意一个即可 |
+| `doc_type` | 报告 / 论文 / 合同 / 规范 / 手册 / 其他 | 比标签粗一层；固定列表是为了能稳定筛选，自由输入会变成「报告」「汇报」「report」三份 |
+| `effective_at` | `YYYY-MM-DD` | 资料**生效**日期（财报是季度末、合同是签署日），不是上传时间 |
+| `content_hash` | 文件内容的 SHA-256 | 同一知识库里重复上传不再切块和向量化 |
+
+在知识库的文档行点「资料信息」（滑块图标）就能填这三项，列表里直接显示成小标签和日期；对话页工具栏的「筛选」按标签、类型和日期区间限定检索范围，按钮上的数字表示生效了几项条件。
+
+**过滤必须两路都下推。** 向量路在 Qdrant 里按 payload 过滤，关键词路在 MySQL 里按 `documents` 过滤。只过滤一路的后果是：向量路已经排除了范围外的分块，关键词路又把它们捞回来，RRF 融合后照样进提示词。两条路径的条件分别由 `server/src/modules/rag/filters.ts` 的 `qdrantFilterConditions` / `sqlFilterConditions` 生成，语义完全一致：标签和类型是「任一命中」（多选是「或」），日期是闭区间。`effective_at` 在 payload 里存成 `20260101` 这样的整数，因为 Qdrant 的 range 过滤只支持数值。
+
+Qdrant 里的元数据是 MySQL 的副本：改标签时会同步 payload（`setDocumentPayload`），同步失败只记日志不回滚——MySQL 是事实来源，取正文时 SQL 还会再按条件过滤一次兜底，代价是向量路可能暂时用旧标签召回。payload 索引（`tags` / `doc_type` 用 keyword，`effective_at` 用 integer）在启动时补齐，已有集合不用重建。
+
+**重复上传直接挡住**：上传时算 SHA-256，同一知识库里已存在相同内容就返回 `409`（「这个文件的内容与知识库里的《xxx》完全相同」），不再解析、不再嵌入。唯一键是 `(knowledge_base_id, content_hash)`，换一个知识库上传同一份文件仍然允许；并发上传靠唯一键兜底，转成同样的 409 文案。笔记「加入知识库」用同一套哈希（内容为 `# 标题 + 正文`），撞上时会提示「已有一份内容完全相同的文档」。
+
+**老数据要补两样**：迁移前上传的文档 `content_hash` 为 `null`（再上传一次同文件才会被识别为重复），向量 payload 里也没有这三个字段（按标签过滤时它们不会被命中）。跑一次 `npm run reindex` 可以补 payload（只重算向量和 payload，不重新解析），`npm run rechunk` 则连解析和切片一起重做。
+
+接口：
+
+```text
+PATCH /api/documents/:id      { name?, tags?, docType?, effectiveAt? }   只传要改的；null / 空串表示清空
+GET   /api/documents/tags     → [{ tag, count }]                         对话页筛选面板的选项
+POST  /api/rag/search         { query, filters: { tags, docTypes, from, to } }
+POST  /api/chat               { messages, knowledgeBaseIds, filters: { … } }
+```
+
+问答时的筛选会写进 `messages.retrieval_meta.filters`，回放坏例时能区分「库里没有」和「被筛选条件排除了」。
+
 ### 检索调优
 
 问答的检索结果有两个可调点：

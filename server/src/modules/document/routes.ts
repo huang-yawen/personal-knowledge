@@ -9,7 +9,10 @@ import { pool } from "../../db";
 import { parseId } from "../knowledge-base/routes";
 import { recordActivity } from "../activity/repository";
 import { removeDocument } from "./remove";
+import { sha256File } from "./digest";
+import { parseMetadataPatch, payloadMetadata, toMetadata } from "./metadata";
 import { enqueue } from "../worker/queue";
+import { setDocumentPayload } from "../rag/qdrant";
 import { DOCX_MIME, IMAGE_MIMES, sniffImageMime, stripPdfPrefix } from "../worker/parse";
 import type { ParseQuality } from "../worker/quality";
 import { currentUserId, type AuthedRequest } from "../auth/context";
@@ -44,12 +47,16 @@ type DocumentRow = RowDataPacket & {
   suggestedQuestions: string[] | null;
   parseQuality: ParseQuality | null;
   needsReview: number;
+  // 元数据：tags 是 JSON 列（mysql2 会解析成数组），effective_at 用 DATE_FORMAT 取成 YYYY-MM-DD
+  tags: string[] | null;
+  docType: string | null;
+  effectiveAt: string | null;
   createdAt: Date;
   updatedAt: Date;
 };
 
 const documentColumns = `id, knowledge_base_id AS knowledgeBaseId, original_name AS name, mime_type AS mimeType,
-  size_bytes AS sizeBytes, status, error_message AS errorMessage, source_note_id AS sourceNoteId, summary, suggested_questions AS suggestedQuestions, parse_quality AS parseQuality, needs_review AS needsReview, created_at AS createdAt, updated_at AS updatedAt`;
+  size_bytes AS sizeBytes, status, error_message AS errorMessage, source_note_id AS sourceNoteId, summary, suggested_questions AS suggestedQuestions, parse_quality AS parseQuality, needs_review AS needsReview, tags, doc_type AS docType, DATE_FORMAT(effective_at, '%Y-%m-%d') AS effectiveAt, created_at AS createdAt, updated_at AS updatedAt`;
 
 // 能按 OCR 重新解析的类型：PDF 和图片（Word / 文本本来就有文字层，重解析没有意义）
 const canOcrReparse = (mimeType: string) => mimeType === "application/pdf" || Object.values(IMAGE_MIMES).includes(mimeType);
@@ -193,10 +200,34 @@ documentRouter.post("/knowledge-bases/:id/documents", async (req, res) => {
 
   // multer 把文件名按 latin1 解码，中文会乱码，这里还原成 UTF-8
   const originalName = Buffer.from(file.originalname, "latin1").toString("utf8");
+
+  // 内容去重：同一知识库里已经有一份字节完全相同的文件就不再切块、向量化。
+  // 这里必须在上传时就挡住——重复导入一份大 PDF 的代价是重新解析 + 重新嵌入
+  let contentHash: string;
+  try {
+    contentHash = await sha256File(file.path);
+  } catch (error) {
+    await discard(file);
+    throw error;
+  }
+  const [duplicates] = await pool.query<RowDataPacket[]>(
+    "SELECT id, original_name AS name FROM documents WHERE user_id = ? AND knowledge_base_id = ? AND content_hash = ? LIMIT 1",
+    [currentUserId(), kbId, contentHash],
+  );
+  const duplicate = duplicates[0];
+  if (duplicate) {
+    await discard(file);
+    res.status(409).json({
+      error: `这个文件的内容与知识库里的《${duplicate.name as string}》完全相同，已跳过（如要更新请先删除旧文档）`,
+      duplicateId: duplicate.id,
+    });
+    return;
+  }
+
   try {
     const [result] = await pool.query<ResultSetHeader>(
-      `INSERT INTO documents (user_id, knowledge_base_id, original_name, stored_path, mime_type, size_bytes)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO documents (user_id, knowledge_base_id, original_name, stored_path, mime_type, size_bytes, content_hash)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
         currentUserId(),
         kbId,
@@ -204,6 +235,7 @@ documentRouter.post("/knowledge-bases/:id/documents", async (req, res) => {
         path.relative(config.uploadDir, file.path),
         fileTypes[ext].mime,
         file.size,
+        contentHash,
       ],
     );
     const [created] = await pool.query<DocumentRow[]>(`SELECT ${documentColumns} FROM documents WHERE id = ?`, [
@@ -215,6 +247,11 @@ documentRouter.post("/knowledge-bases/:id/documents", async (req, res) => {
   } catch (error) {
     // 入库失败时不留下孤立文件
     await discard(file);
+    // 并发上传同一份文件时唯一键会拦下来（上面的查询挡不住这种竞态），对用户来说还是「已存在」
+    if ((error as { code?: string } | null)?.code === "ER_DUP_ENTRY") {
+      res.status(409).json({ error: "这个文件的内容已经在知识库里了，已跳过" });
+      return;
+    }
     throw error;
   }
 });
@@ -247,6 +284,26 @@ documentRouter.get("/documents/:id/chunks", async (req, res) => {
     [id, currentUserId()],
   );
   res.json({ document: docs[0], chunks });
+});
+
+// 当前用户用过的全部标签及数量，给对话页的检索范围面板做可选项。
+// 标签总量很少（每人几份到几十份文档），在内存里聚合比写 JSON_TABLE 的 SQL 更好读
+documentRouter.get("/documents/tags", async (_req, res) => {
+  const [rows] = await pool.query<RowDataPacket[]>(
+    "SELECT tags FROM documents WHERE user_id = ? AND tags IS NOT NULL",
+    [currentUserId()],
+  );
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    for (const tag of Array.isArray(row.tags) ? (row.tags as string[]) : []) {
+      counts.set(tag, (counts.get(tag) ?? 0) + 1);
+    }
+  }
+  res.json(
+    [...counts]
+      .map(([tag, count]) => ({ tag, count }))
+      .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag)),
+  );
 });
 
 // 重试：失败的文档重新排队；低质量文档可以带 mode=ocr，跳过文字层按扫描件重新解析
@@ -284,36 +341,80 @@ documentRouter.post("/documents/:id/retry", async (req, res) => {
   res.json(updated[0]);
 });
 
-// 重命名只改显示名称（original_name），磁盘上的随机文件名不变；已保存的引用快照保持当时的名字
+// 修改文档信息：名称、标签、资料类型、生效日期。
+// 只改显示名称（original_name），磁盘上的随机文件名不变；已保存的引用快照保持当时的名字
 documentRouter.patch("/documents/:id", async (req, res) => {
   const id = parseId(req.params.id);
-  const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
-  if (!name || name.length > 255) {
-    res.status(400).json({ error: "名称不能为空，且不超过 255 个字符" });
+  const body = (typeof req.body === "object" && req.body !== null ? req.body : {}) as Record<string, unknown>;
+  const patch = parseMetadataPatch(body);
+  if (typeof patch === "string") {
+    res.status(400).json({ error: patch });
     return;
   }
-  // 来自笔记的文档名称跟随笔记标题，在这里改会在下次同步时被覆盖
-  const [fromNote] = id
-    ? await pool.query<RowDataPacket[]>("SELECT id FROM documents WHERE id = ? AND user_id = ? AND source_note_id IS NOT NULL", [
+
+  // 名称是可选的：只想改标签 / 类型 / 日期时不用带上名字
+  let name: string | undefined;
+  if (body.name !== undefined) {
+    name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name || name.length > 255) {
+      res.status(400).json({ error: "名称不能为空，且不超过 255 个字符" });
+      return;
+    }
+  }
+  const changesMetadata = patch.tags !== undefined || patch.docType !== undefined || patch.effectiveAt !== undefined;
+  if (name === undefined && !changesMetadata) {
+    res.status(400).json({ error: "没有要更新的内容" });
+    return;
+  }
+
+  const [rows] = id
+    ? await pool.query<RowDataPacket[]>("SELECT id, source_note_id AS sourceNoteId FROM documents WHERE id = ? AND user_id = ?", [
         id,
         currentUserId(),
       ])
     : [[]];
-  if (fromNote.length > 0) {
-    res.status(409).json({ error: "来自笔记的文档请在笔记里修改标题" });
-    return;
-  }
-  const [result] = id
-    ? await pool.query<ResultSetHeader>("UPDATE documents SET original_name = ? WHERE id = ? AND user_id = ?", [
-        name,
-        id,
-        currentUserId(),
-      ])
-    : [undefined];
-  if (!id || !result || result.affectedRows === 0) {
+  if (!id || rows.length === 0) {
     res.status(404).json({ error: "文档不存在" });
     return;
   }
-  const [rows] = await pool.query<DocumentRow[]>(`SELECT ${documentColumns} FROM documents WHERE id = ?`, [id]);
-  res.json(rows[0]);
+  // 来自笔记的文档名称跟随笔记标题，在这里改会在下次同步时被覆盖
+  if (name !== undefined && rows[0].sourceNoteId !== null) {
+    res.status(409).json({ error: "来自笔记的文档请在笔记里修改标题" });
+    return;
+  }
+
+  const sets: string[] = [];
+  const params: unknown[] = [];
+  if (name !== undefined) {
+    sets.push("original_name = ?");
+    params.push(name);
+  }
+  if (patch.tags !== undefined) {
+    sets.push("tags = ?");
+    // 空数组存 NULL：没标签和空标签在检索里都应该等价于「不在任何标签分组」
+    params.push(patch.tags.length > 0 ? JSON.stringify(patch.tags) : null);
+  }
+  if (patch.docType !== undefined) {
+    sets.push("doc_type = ?");
+    params.push(patch.docType);
+  }
+  if (patch.effectiveAt !== undefined) {
+    sets.push("effective_at = ?");
+    params.push(patch.effectiveAt);
+  }
+  await pool.query(`UPDATE documents SET ${sets.join(", ")} WHERE id = ? AND user_id = ?`, [...params, id, currentUserId()]);
+
+  const [updated] = await pool.query<DocumentRow[]>(`SELECT ${documentColumns} FROM documents WHERE id = ?`, [id]);
+  const document = updated[0];
+
+  // 向量库里的 payload 是 MySQL 的副本，改完要同步过去，否则新的标签过滤不到这份文档。
+  // 同步失败不回滚元数据：MySQL 是事实来源，检索时 SQL 还会再按条件过滤一次；
+  // 但向量路会暂时用旧标签召回，所以要留下明确的日志
+  if (changesMetadata) {
+    const metadata = toMetadata(document);
+    await setDocumentPayload(id, payloadMetadata(metadata)).catch((error: unknown) =>
+      console.error(`文档 ${id} 的元数据已保存，但同步向量库失败，标签/日期过滤可能暂时不生效`, error),
+    );
+  }
+  res.json(document);
 });

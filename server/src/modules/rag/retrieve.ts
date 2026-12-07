@@ -9,6 +9,7 @@ import { searchLiteralChunks, decideRoute, type RouteDecision } from "./route";
 import { reciprocalRankFusion } from "./fuse";
 import { buildContext, type ChunkKind } from "../worker/chunk";
 import { currentUserId } from "../auth/context";
+import { sqlFilterConditions, type RetrievalFilters } from "./filters";
 
 export type RetrievedChunk = {
   chunkId: number;
@@ -186,6 +187,8 @@ export const retrieveChunks = async (
   query: string,
   options: {
     knowledgeBaseIds?: number[];
+    // 元数据范围过滤（标签 / 类型 / 生效日期），同时下推到向量路和关键词路
+    filters?: RetrievalFilters;
     limit?: number;
     minScore?: number;
     stats?: RetrievalStats;
@@ -228,6 +231,7 @@ export const retrieveChunks = async (
   const hits = await searchPoints(vector, {
     knowledgeBaseIds: options.knowledgeBaseIds,
     limit: recallLimit,
+    filters: options.filters,
   });
   // 精排时会做真正的相关性判断，召回阶段的阈值可以放宽，避免在精排前误杀
   const minScore = options.minScore ?? (wantRerank ? config.retrieval.recallMinScore : config.retrieval.minScore);
@@ -240,6 +244,7 @@ export const retrieveChunks = async (
     ? await searchLiteralChunks(literalQuery, {
         knowledgeBaseIds: options.knowledgeBaseIds,
         limit: config.retrieval.hybrid.keywordLimit,
+        filters: options.filters,
       }).catch((error: unknown) => {
         console.error("[retrieval] 关键词检索失败，只用向量结果", error);
         return [] as KeywordHit[];
@@ -275,14 +280,17 @@ export const retrieveChunks = async (
     orderedIds = keyword.map((hit) => hit.chunkId);
   }
 
+  // 取正文时再按元数据条件兜一次底：MySQL 是元数据的事实来源，Qdrant 里的是副本。
+  // 改标签时同步 payload 失败的话，向量路可能还按旧标签召回，这里能把它挡住
+  const filter = sqlFilterConditions(options.filters);
   const [rows] = await pool.query<RowDataPacket[]>(
     `SELECT c.id, c.knowledge_base_id, c.document_id, c.content, c.page_number,
             c.heading_path, c.chunk_kind, d.original_name, s.content AS section_content
      FROM document_chunks c
      JOIN documents d ON d.id = c.document_id
      LEFT JOIN document_sections s ON s.id = c.section_id
-     WHERE c.id IN (?) AND c.user_id = ?`,
-    [orderedIds, currentUserId()],
+     WHERE c.id IN (?) AND c.user_id = ? ${filter.sql}`,
+    [orderedIds, currentUserId(), ...filter.params],
   );
   const byId = new Map(rows.map((row) => [row.id as number, row]));
   const chunks: RetrievedChunk[] = orderedIds.flatMap((chunkId) => {

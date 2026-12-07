@@ -551,3 +551,46 @@ a.nav-item:visited { color: var(--text); }
 .admin-tag.unused { background: var(--blue-soft); color: var(--blue); }
 
 .file-type.docx { color: var(--accent-blue); background: rgba(0, 122, 255, .1); }
+
+/* 资料信息：文档行里显示标签 / 类型 / 生效日期，弹窗里编辑。
+   标签和类型用来限定 AI 检索范围，所以要在列表里直接看得见，不然用户不知道这份资料能被筛到 */
+.document-meta { display: flex; align-items: center; gap: 4px; margin-top: 2px; overflow: hidden; white-space: nowrap; }
+.document-meta em { flex: none; padding: 0 6px; border-radius: 8px; background: var(--surface-soft); color: var(--muted); font-size: 10px; font-style: normal; line-height: 16px; }
+.document-meta span { flex: none; color: var(--blue); font-size: 10px; line-height: 16px; }
+.create-modal select { width: 100%; border: 1px solid var(--line); border-radius: 9px; color: var(--text); background: var(--surface-soft); outline: none; padding: 9px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+.create-modal select:focus { border-color: var(--blue); box-shadow: 0 0 0 3px var(--blue-soft); }
+.create-modal .modal-hint { color: var(--muted); font-size: 11px; font-weight: 400; }
+
+/* 仅资料 / 筛选开关：工具栏上的两个 pill 按钮（此前 .strict-toggle 只有类名没有样式） */
+.strict-toggle, .filter-toggle { height: 33px; display: flex; align-items: center; gap: 6px; padding: 0 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); color: var(--muted); font-size: 12px; font-weight: 600; cursor: pointer; }
+.strict-toggle:hover, .filter-toggle:hover { background: var(--hover); }
+.strict-toggle.active, .filter-toggle.active { color: var(--blue); border-color: var(--blue); background: var(--blue-soft); }
+.filter-picker { position: relative; }
+
+/* 筛选面板：标签 / 类型多选（任一命中）+ 生效日期区间 */
+.filter-menu { position: absolute; left: 0; top: calc(100% + 4px); z-index: 41; width: min(340px, calc(100vw - 40px)); padding: 12px; display: grid; gap: 8px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: var(--shadow); }
+.filter-menu-title { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--text); font-size: 11px; font-weight: 650; }
+.filter-menu-title small { color: var(--muted); font-size: 10px; font-weight: 500; }
+.filter-menu-empty { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.filter-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.filter-chip { height: 25px; padding: 0 9px; display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line); border-radius: 13px; background: var(--surface); color: var(--muted); font-size: 11px; cursor: pointer; }
+.filter-chip small { color: inherit; opacity: .65; font-size: 10px; }
+.filter-chip:hover { background: var(--hover); }
+.filter-chip.selected { border-color: var(--blue); background: var(--blue-soft); color: var(--blue); }
+.filter-range { display: flex; align-items: center; gap: 6px; }
+.filter-range input { flex: 1; min-width: 0; height: 30px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); color: var(--text); font: inherit; font-size: 11px; outline: none; }
+.filter-range input:focus { border-color: var(--blue); }
+.filter-range span { flex: none; color: var(--muted); font-size: 11px; }
+.filter-menu-footer { display: flex; justify-content: space-between; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.filter-menu-footer button { height: 29px; padding: 0 10px; border: 0; border-radius: 8px; font-size: 11px; font-weight: 600; cursor: pointer; }
+.filter-clear { color: var(--muted); background: var(--surface-soft); }
+.filter-clear:disabled { opacity: .45; cursor: default; }
+.filter-done { color: var(--on-accent); background: var(--blue); }
+
+/* 窄屏工具栏塞不下两个开关的文字，只留图标（title / aria-label 仍可读） */
+@media (max-width: 760px) {
+  .chat-toolbar { gap: 6px; }
+  .filter-toggle span, .strict-toggle span { display: none; }
+  .filter-toggle, .strict-toggle { padding: 0 8px; }
+  .library-selector > span { max-width: 110px; }
+}

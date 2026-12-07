@@ -13,6 +13,7 @@ import {
   type RetrievedChunk,
 } from "../rag/retrieve";
 import { buildRetrievalQuery } from "../rag/query";
+import { parseRetrievalFilters } from "../rag/filters";
 import {
   conversationExists,
   createConversation,
@@ -166,13 +167,14 @@ chatRouter.post("/", async (req, res) => {
   const body = (typeof req.body === "object" && req.body !== null ? req.body : {}) as Record<string, unknown>;
   const messages = parseMessages(body.messages);
   const knowledgeBaseIds = parseIdList(body.knowledgeBaseIds);
+  const filters = parseRetrievalFilters(body.filters);
   const conversationId = parseOptionalId(body.conversationId);
   if (!messages) {
     res.status(400).json({ error: `消息格式不正确（最后一条需为用户消息，单条不超过 ${config.chat.maxMessageChars} 字）` });
     return;
   }
-  if (knowledgeBaseIds === "invalid" || conversationId === "invalid") {
-    res.status(400).json({ error: "知识库范围或对话 id 不正确" });
+  if (knowledgeBaseIds === "invalid" || conversationId === "invalid" || filters === "invalid") {
+    res.status(400).json({ error: "知识库范围、对话 id 或筛选条件不正确" });
     return;
   }
   if (!(await ownsKnowledgeBases(knowledgeBaseIds))) {
@@ -233,6 +235,8 @@ chatRouter.post("/", async (req, res) => {
   const buildRetrievalMeta = () => ({
     retrievalQuery: truncate(retrievalQuery, 2000),
     rewritten: retrievalQuery !== question,
+    // 本次生效的范围筛选：坏例回放时要能看出「是没检索到，还是被过滤掉了」
+    filters: filters ?? null,
     invalidCitations,
     generalKnowledgeCitations,
     stages: {
@@ -312,6 +316,7 @@ chatRouter.post("/", async (req, res) => {
     const retrievalStartedAt = Date.now();
     const chunks = await retrieveChunks(retrievalQuery, {
       knowledgeBaseIds,
+      filters,
       limit: settings.topK,
       stats: retrievalStats,
       // 精排用实际检索串：追问时它带着上一轮的主语，用原话（如“它有什么优点”）判断相关性会失准；
@@ -398,6 +403,8 @@ chatRouter.post("/", async (req, res) => {
       JSON.stringify({
         event: "chat",
         knowledgeBaseIds,
+        // 元数据范围筛选（标签 / 类型 / 日期），为空表示不限范围
+        filters: filters ?? null,
         questionChars: question.length,
         // 是否拼接了上一轮问题（追问）；检索命中数和分数用来标定 RETRIEVAL_MIN_SCORE
         rewritten: retrievalQuery !== question,

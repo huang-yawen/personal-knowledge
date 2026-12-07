@@ -17,7 +17,7 @@
 | 引用 | 回答下方来源标签 + 阅读抽屉定位高亮 + 依据说明 | `src/components/MessageSources.tsx`、`src/components/DocumentReader.tsx` | 正文里的 `[1]` 不可点击；无效编号被静默丢弃 |
 | 拒答 | 严格模式提示词 + `【通用知识】` 标注 | `server/src/modules/chat/prompt.ts` | 严格模式藏在个人中心；默认模式 0/5 正确拒答是已知取舍 |
 | 解析 | PDF / DOCX / TXT / MD / 图片 OCR，逐页容错 | `server/src/modules/worker/parse.ts` | DOCX 只取纯文本（标题/表格丢失）；PDF 表格无结构；无解析质量评估 |
-| 治理 | 知识库范围过滤、笔记→知识库同步、`outdated` 标记 | `server/src/modules/note/knowledge.ts` | 文档无标签/日期/版本/归档/替代关系；无内容去重 |
+| 治理 | 知识库范围过滤、笔记→知识库同步、`outdated` 标记 | `server/src/modules/note/knowledge.ts` | 文档已支持标签/类型/生效日期与内容去重；仍无归档、替代关系和版本号 |
 | 评估 | 23 条测集，recall@k / MRR / 拒答 / 耗时，报告落盘 | `server/eval/run.ts`、`dataset.json` | 只评检索，不评生成；集太小且全是"关于本项目文档"的语义题 |
 | 反馈 | assistant-ui 的点赞/点踩组件已接好（`thread.aui.tsx`） | `src/components/assistant-ui/elements/thread.aui.tsx:702` | 没传 `feedback` adapter，按钮不显示；无表、无接口、无归因 |
 
@@ -343,6 +343,8 @@ type ChatEvent =
 - 对话页的范围选择器加"高级筛选"，文档行显示标签；
 - 验收：带标签/日期的查询只返回符合范围的资料；重复上传不增加分块数。
 
+> 进度：2026-12-07，完成。迁移 023 加了 `tags` / `doc_type` / `effective_at` / `content_hash` 和唯一键 `(knowledge_base_id, content_hash)`（归档与替代列没做，留给 3.4）。`rag/filters.ts` 把同一个 `RetrievalFilters` 翻译成 Qdrant 条件和 MySQL 条件：标签、类型都是「任一命中」，日期闭区间；关键词路的 SQL 用 `JSON_OVERLAPS(d.tags, CAST(? AS JSON))`，取正文时再兜一次底（MySQL 是事实来源，Qdrant 只是副本）。元数据改动后调 `setDocumentPayload` 同步 payload，失败只记日志不回滚；`tags` / `doc_type` / `effective_at` 的 payload 索引在启动时幂等补齐。上传时算 SHA-256，同知识库重复内容直接 409（并发靠唯一键兜底），笔记同步用同一套哈希。前端：文档行的「资料信息」弹窗填标签/类型/日期（顺带把原来的 `window.prompt` 重命名并了进来），列表里显示标签和日期；对话页工具栏加了「筛选」面板，条件写进 `retrieval_meta.filters`。验证：临时账号上传三份资料，15 项检查全通过——标签+截止日期只回 Q1、标签+起始日期只回 Q2、类型过滤不带出未设类型的文档、不存在的标签返回空、`hybrid=true` 时关键词路同样被过滤（说明 SQL 条件生效）、重复上传 409、非法类型/日期 400、删账号清理干净。老文档要注意两点：`content_hash` 为 null（再传一次才会被判重），向量 payload 缺这三个字段（按标签过滤时搜不到），`npm run reindex` 可以补 payload。
+
 ### 3.4 生命周期与新旧冲突
 
 **现状**：笔记有 `outdated`，文档没有"过时/归档/被替代"的概念；新旧资料冲突时，检索可能把旧的排前面。
@@ -433,7 +435,7 @@ type ChatEvent =
 | | 精排缓存/缩池/超时 | `rag/rerank.ts`、`retrieve.ts` | S | P95 < 1.5s |
 | **P2**（1~2 周） | DOCX→Markdown、PDF 表格页 VLM | `worker/parse.ts`、`worker/ocr.ts` | L | 表格题可答 |
 | | 解析质量分级 | `parse.ts`、文档路由/UI | M | 低质量文档被标记 |
-| | 元数据/标签/去重/归档 | `documents` 迁移、检索过滤、UI | L | 范围过滤生效 |
+| | 元数据/标签/去重（归档见 3.4） | `documents` 迁移 023、`rag/filters.ts`、检索过滤、UI | L | 范围过滤生效 |
 | | E2E judge + 夜间回归 | `eval/run.ts`、`eval/judge.ts` | M | 每周出报告 |
 | **P3**（持续） | 指标看板、坏例周会、可选版面解析 | admin/metrics、docs | S | 点踩率下降 |
 

@@ -11,6 +11,9 @@ export type KnowledgeBaseDto = {
 
 export type DocumentStatusDto = "pending" | "parsing" | "embedding" | "done" | "failed";
 
+// 资料类型是比标签更粗的一层分类，取值固定，后端同一份列表做校验
+export const DOCUMENT_TYPES = ["报告", "论文", "合同", "规范", "手册", "其他"] as const;
+
 // 解析质量快照：level 为 ok 时不提示，warn / bad 在文档列表里标出来
 export type ParseQualityDto = {
   level: "ok" | "warn" | "bad";
@@ -40,8 +43,21 @@ export type DocumentDto = {
   // 解析质量：旧文档（迁移前解析）为 null
   parseQuality: ParseQualityDto | null;
   needsReview: boolean;
+  // 元数据：没设置过时 tags 为 null，展示时统一当空数组
+  tags: string[] | null;
+  docType: string | null;
+  // YYYY-MM-DD，没设置时为 null
+  effectiveAt: string | null;
   createdAt: string;
   updatedAt: string;
+};
+
+// 文档信息修改：只传要改的字段，传 null / 空串表示清空
+export type DocumentPatch = {
+  name?: string;
+  tags?: string[];
+  docType?: string | null;
+  effectiveAt?: string | null;
 };
 
 // 登录状态失效（会话过期、被踢下线）时的统一处理，由登录状态模块注册
@@ -81,6 +97,11 @@ export const uploadDocument = (knowledgeBaseId: number, file: File) => {
 
 export const deleteDocument = (id: number) => request<void>(`/documents/${id}`, { method: "DELETE" });
 
+// 当前用户用过的标签及数量，对话页的筛选面板用它列可选项
+export type DocumentTagDto = { tag: string; count: number };
+
+export const listDocumentTags = () => request<DocumentTagDto[]>("/documents/tags");
+
 export type ChatSource = {
   index: number;
   chunkId: number;
@@ -105,17 +126,45 @@ export type ChatEvent =
   | { type: "done" }
   | { type: "error"; message: string };
 
+// 检索范围筛选：标签、类型都是「任一命中」，日期是生效日期的闭区间。
+// 与知识库范围是两回事：知识库是「在哪些资料里找」，筛选是「只看其中符合这些条件的」
+export type ChatFilters = {
+  tags: string[];
+  docTypes: string[];
+  // YYYY-MM-DD，空串表示不限
+  from: string;
+  to: string;
+};
+
+export const emptyChatFilters = (): ChatFilters => ({ tags: [], docTypes: [], from: "", to: "" });
+
+// 筛选按钮上的数字：标签、类型、时间范围各算一项
+export const countChatFilters = (filters: ChatFilters) =>
+  [filters.tags.length, filters.docTypes.length, filters.from || filters.to].filter(Boolean).length;
+
+// 全空时不发给后端：不传 filters 和传空条件等价，但让请求报文保持干净
+const compactFilters = (filters: ChatFilters) => {
+  const body: Record<string, unknown> = {};
+  if (filters.tags.length > 0) body.tags = filters.tags;
+  if (filters.docTypes.length > 0) body.docTypes = filters.docTypes;
+  if (filters.from) body.from = filters.from;
+  if (filters.to) body.to = filters.to;
+  return Object.keys(body).length > 0 ? body : undefined;
+};
+
 // 读取问答接口的 SSE 流，逐个产出事件
 export async function* streamChat(
   messages: { role: "user" | "assistant"; content: string }[],
   knowledgeBaseIds: number[],
   conversationId: number | null,
+  filters: ChatFilters,
   signal: AbortSignal,
 ): AsyncGenerator<ChatEvent> {
+  const compact = compactFilters(filters);
   const response = await fetch("/api/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ messages, knowledgeBaseIds, conversationId }),
+    body: JSON.stringify({ messages, knowledgeBaseIds, conversationId, ...(compact ? { filters: compact } : {}) }),
     signal,
   });
   if (response.status === 401) onUnauthorized?.();
@@ -146,6 +195,8 @@ export type MessageFeedbackRating = "positive" | "negative";
 export type RetrievalMeta = {
   retrievalQuery: string;
   rewritten: boolean;
+  // 本次生效的范围筛选；null 表示没开筛选
+  filters?: ChatFilters | null;
   invalidCitations: number;
   // 通用知识段落里混进来的编号数：这些编号不会生成来源，只用于诊断
   generalKnowledgeCitations?: number;
@@ -264,8 +315,9 @@ export const retryDocument = (id: number, mode?: "ocr") =>
     body: mode ? JSON.stringify({ mode }) : undefined,
   });
 
-export const renameDocument = (id: number, name: string) =>
-  request<DocumentDto>(`/documents/${id}`, { method: "PATCH", body: JSON.stringify({ name }) });
+// 改名称 / 标签 / 类型 / 生效日期：只传要改的字段
+export const updateDocument = (id: number, patch: DocumentPatch) =>
+  request<DocumentDto>(`/documents/${id}`, { method: "PATCH", body: JSON.stringify(patch) });
 
 export type NoteListItemDto = {
   id: number;

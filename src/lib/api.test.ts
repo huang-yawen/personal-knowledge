@@ -37,7 +37,13 @@ test("解析阶段事件，忽略心跳注释，并正确处理跨分片的事�
   );
 
   const events: ChatEvent[] = [];
-  for await (const event of streamChat([{ role: "user", content: "问题" }], [], null, new AbortController().signal)) {
+  for await (const event of streamChat(
+    [{ role: "user", content: "问题" }],
+    [],
+    null,
+    { tags: [], docTypes: [], from: "", to: "" },
+    new AbortController().signal,
+  )) {
     events.push(event);
   }
 
@@ -48,4 +54,31 @@ test("解析阶段事件，忽略心跳注释，并正确处理跨分片的事�
     { type: "saved", messageId: 42 },
     { type: "done" },
   ]);
+});
+
+// 只关心请求体，把响应当成一个空事件流消费掉
+const bodyOf = async (filters: { tags: string[]; docTypes: string[]; from: string; to: string }) => {
+  const fetchMock = vi.fn().mockResolvedValue(new Response(streamOf(['data: {"type":"done"}\n\n']), { status: 200 }));
+  vi.stubGlobal("fetch", fetchMock);
+  const events: ChatEvent[] = [];
+  for await (const event of streamChat(
+    [{ role: "user", content: "问题" }],
+    [3],
+    null,
+    filters,
+    new AbortController().signal,
+  )) {
+    events.push(event);
+  }
+  return JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string) as Record<string, unknown>;
+};
+
+test("筛选条件为空时不带 filters 字段", async () => {
+  const body = await bodyOf({ tags: [], docTypes: [], from: "", to: "" });
+  expect(body).toEqual({ messages: [{ role: "user", content: "问题" }], knowledgeBaseIds: [3], conversationId: null });
+});
+
+test("筛选条件非空时原样带上，只传填了的那几项", async () => {
+  const body = await bodyOf({ tags: ["财报"], docTypes: [], from: "2026-01-01", to: "" });
+  expect(body.filters).toEqual({ tags: ["财报"], from: "2026-01-01" });
 });
