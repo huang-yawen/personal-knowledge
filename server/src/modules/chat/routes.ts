@@ -29,6 +29,7 @@ import { buildSystemPrompt, PROMPT_VERSION, type PromptOptions } from "./prompt"
 import { collectAnswerCitations } from "./citations";
 import { loadConversationSummary, refreshConversationSummary } from "../conversation/summary";
 import { CHUNKER_VERSION } from "../worker/chunk";
+import { recordChatMetrics } from "./metrics";
 
 type Usage = { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
 
@@ -82,13 +83,14 @@ const streamAnswer = async (
     if (!payload || payload === "[DONE]") return;
     // 模型偶发返回非 JSON 行（代理注入的错误页、连接中途截断、上游夹带的注释等）。
     // 裸 JSON.parse 抛错会打断整个 for 循环、让整条回答失败；跳过这一行继续读即可。
-    let data: { choices?: { delta?: { content?: string | null } }[]; usage?: Usage };
+    let data: { choices?: { delta?: { content?: string | null } }[]; usage?: Usage } | undefined;
     try {
       data = JSON.parse(payload);
     } catch {
       console.error("模型流返回了非 JSON 行，已跳过", payload.slice(0, 200));
       return;
     }
+    if (!data) return;
     const text = data.choices?.[0]?.delta?.content;
     if (text) onDelta(text);
     if (data.usage) usage = data.usage;
@@ -316,10 +318,14 @@ chatRouter.post("/", async (req, res) => {
     await touchConversation(activeConversationId, knowledgeBaseIds);
     writeEvent(res, { type: "conversation", id: activeConversationId });
 
-    const settings = await getSettings();
+    // 两件事互不依赖：settings 读用户配置，historySummary 只按对话 id 查更早对话的摘要。
+    // 串行 await 会白等一次数据库往返，并行后首字延迟少几十毫秒。
+    const [settings, historySummary] = await Promise.all([
+      getSettings(),
+      // 长对话里最近 N 条之外的内容靠摘要传下去
+      loadConversationSummary(activeConversationId),
+    ]);
     requestSettings = { topK: settings.topK, strictMode: settings.strictMode, replyStyle: settings.replyStyle };
-    // 更早的对话被压缩成的摘要：长对话里最近 N 条之外的内容靠它传下去
-    const historySummary = await loadConversationSummary(activeConversationId);
     // 追问（“它有什么优点”“第二点展开说说”）单独去做向量检索没有主语，先拼上上一轮的问题
     retrievalQuery = buildRetrievalQuery(question, messages.slice(0, -1));
     const retrievalStartedAt = Date.now();
@@ -409,6 +415,8 @@ chatRouter.post("/", async (req, res) => {
     }
     // 记账：正常结束用模型返回的 usage；中途停止拿不到时按字数估算
     if (usage || answer) recordUsage("chat", usage?.total_tokens ?? estimateTokens(question.length + answer.length));
+    // 耗时聚合：每累计若干条打印一次 p50/p95，比逐行翻日志更快看出「整体变慢了吗」
+    recordChatMetrics({ retrievalMs: retrievalMs ?? null, firstTokenMs: firstTokenMs ?? null, followupMs: followupMs ?? null, totalMs: Date.now() - startedAt });
     // 记录检索参数与用量，便于排查幻觉和成本；不记录问题和回答内容
     console.log(
       JSON.stringify({

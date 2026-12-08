@@ -11,6 +11,7 @@
 
   python server/eval/ragas_test.py                  # 全量 80 条
   python server/eval/ragas_test.py --limit 5        # 先跑 5 条试水，确认链路通
+  python server/eval/ragas_test.py --collect-concurrency 8   # 采集并发调到 8（后端扛得住时）
   python server/eval/ragas_test.py --type literal   # 只跑某一题型（可逗号分隔多个）
   python server/eval/ragas_test.py --no-score       # 只采集回答，不打分（省裁判费用）
   python server/eval/ragas_test.py --reuse          # 复用上次采集结果，只重新打分（调指标时用）
@@ -164,6 +165,9 @@ class Settings:
     embed_base_url: str
     embed_model: str
     timeout: float = 180.0
+    # 采集阶段同时提问的条数；collect() 读这个值而不是直接读环境变量，
+    # 这样命令行 --collect-concurrency 和环境变量可以统一在 Settings 里处理
+    collect_concurrency: int = 4
     case_concurrency: int = 2
     metric_concurrency: int = 3
     use_cache: bool = True
@@ -191,6 +195,7 @@ class Settings:
             embed_base_url=(embed_base or judge_base or "https://api.openai.com/v1").rstrip("/"),
             embed_model=embed_model or "text-embedding-3-small",
             timeout=float(args.timeout or env_int("EVAL_TIMEOUT", 180)),
+            collect_concurrency=args.collect_concurrency or env_int("RAGAS_COLLECT_CONCURRENCY", 4),
             case_concurrency=args.case_concurrency or env_int("RAGAS_CASE_CONCURRENCY", 2),
             metric_concurrency=args.metric_concurrency or env_int("RAGAS_METRIC_CONCURRENCY", 3),
             use_cache=(os.getenv("RAGAS_CACHE", "1") not in ("0", "false", "False")),
@@ -554,7 +559,7 @@ async def collect(backend: Backend, cases: list[Case], settings: Settings) -> No
     # 并发提问：后端每条都是完整的 SSE 生成，串行跑 80 条就是一两个小时。
     # followup 只依赖上一题的 question 原文（来自 dataset.json 的静态文本），
     # 不等上一题的回答，所以并发是安全的。默认 4，太小没收益，太大容易撞限流。
-    concurrency = env_int("RAGAS_COLLECT_CONCURRENCY", 4)
+    concurrency = settings.collect_concurrency
     sem = asyncio.Semaphore(concurrency)
 
     fatal = asyncio.Event()          # 一旦 set，停止派发新任务
@@ -601,7 +606,8 @@ async def collect(backend: Backend, cases: list[Case], settings: Settings) -> No
                                 )
                             )
                             fatal.set()
-                print(f"[{index:>3}/{total}] {case.id:<4} ✗ {message[:160]}")
+                    # 失败日志也放锁内：并发时多行报错才不会交错成看不懂的样子
+                    print(f"[{index:>3}/{total}] {case.id:<4} ✗ {message[:160]}")
                 return
 
             case.answer = reply.answer
@@ -681,7 +687,13 @@ class Scorer:
 
                 CACHE_DIR.mkdir(parents=True, exist_ok=True)
                 cache = DiskCacheBackend(cache_dir=str(CACHE_DIR))
-            except Exception:
+            except Exception as exc:
+                # 以前这里把异常静默吞掉：用户以为「重跑几乎不花钱」，实际每次都全量重打分。
+                # 明确打印并给出最常见的原因，否则跑一次几十分钟都不知道缓存没生效。
+                print(
+                    f"⚠️  裁判缓存不可用，本次打分不会命中缓存（{type(exc).__name__}: {str(exc)[:120]}）。\n"
+                    "   最常见原因是没装 diskcache：pip install diskcache；也可设 RAGAS_CACHE=0 主动关闭。"
+                )
                 cache = None
 
         mode = None
@@ -821,7 +833,8 @@ class Scorer:
                 )
             else:
                 skip("answer_correctness", "数据集缺少标准答案")
-        async with self._case_sem:            results = await asyncio.gather(*(self._run_metric(name, factory) for name, factory in jobs.items()))
+        async with self._case_sem:
+            results = await asyncio.gather(*(self._run_metric(name, factory) for name, factory in jobs.items()))
         for name, value, error in results:
             if error is not None:
                 case.bad_metrics[name] = error
@@ -1009,6 +1022,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--judge-key", default=None, help="裁判模型 API Key（默认读 .env 的 DEEPSEEK_API_KEY）")
     parser.add_argument("--judge-base", default=None, help="裁判模型 Base URL")
     parser.add_argument("--judge-model", default=None, help="裁判模型名")
+    parser.add_argument("--collect-concurrency", type=int, default=None, help="采集阶段并发提问的条数，默认 4（等价于环境变量 RAGAS_COLLECT_CONCURRENCY）")
     parser.add_argument("--case-concurrency", type=int, default=None, help="并发打分的用例数，默认 2")
     parser.add_argument("--metric-concurrency", type=int, default=None, help="同一用例内并发指标数，默认 3")
     parser.add_argument("--timeout", type=float, default=None, help="单次请求超时秒数，默认 180")
@@ -1098,7 +1112,19 @@ async def run(args: argparse.Namespace) -> int:
                     )
 
             print(f"\n================= 采集（{len(cases)} 条）=================")
-            await collect(backend, cases, settings)
+            try:
+                await collect(backend, cases, settings)
+            except BaseException:
+                # 采集中断（额度用完、向量库挂了、Ctrl-C）：先把已完成的落盘。
+                # 不写的话跑了几十分钟的几十条回答全丢，下次还得从第 1 条重问一遍。
+                done = sum(1 for case in cases if case.answer)
+                if done > 0:
+                    write_report(out_path, build_report(cases, settings, dataset_meta, started))
+                    print(
+                        f"\n⚠️  采集中断，已把完成的 {done}/{len(cases)} 条保存到 {out_path}\n"
+                        "   修好问题（额度/向量库）后可以 --reuse 直接打分，或重新采集。"
+                    )
+                raise
             if not any(case.answer for case in cases):
                 first = next((case.error for case in cases if case.error), "未知原因")
                 raise FatalError(
@@ -1126,7 +1152,9 @@ async def run(args: argparse.Namespace) -> int:
         print(f"✓ 裁判缓存：{CACHE_DIR}")
     print("检查裁判与向量模型是否可用（一次很短的调用）...")
     await scorer.preflight()
-    print(f"✓ 可用；并发：用例 {settings.case_concurrency} × 指标 {settings.metric_concurrency}")
+    print(
+        f"✓ 可用；并发：采集 {settings.collect_concurrency} 条 × 用例 {settings.case_concurrency} × 指标 {settings.metric_concurrency}"
+    )
     print("提示：一条要 10~15 次裁判调用，慢是正常的；重跑同样数据会命中缓存。\n")
     scorer.attach(len(cases))
     await scorer.score(cases)
@@ -1148,7 +1176,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n✗ {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        print("\n已中断；已采集的部分不会自动保存（打分中途中断可加 --reuse 复用上次报告）", file=sys.stderr)
+        print("\n已中断；采集中断时会把已完成的用例落盘，打分中途中断可加 --reuse 复用上次报告", file=sys.stderr)
         return 130
 
 

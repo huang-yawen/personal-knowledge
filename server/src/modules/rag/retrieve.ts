@@ -227,21 +227,21 @@ export const retrieveChunks = async (
     options.stats.routeReason = routeDecision.routeReason;
   }
 
-  const [vector] = await embedTexts([query]);
-  const hits = await searchPoints(vector, {
-    knowledgeBaseIds: options.knowledgeBaseIds,
-    limit: recallLimit,
-    filters: options.filters,
-  });
-  // 精排时会做真正的相关性判断，召回阶段的阈值可以放宽，避免在精排前误杀
-  const minScore = options.minScore ?? (wantRerank ? config.retrieval.recallMinScore : config.retrieval.minScore);
-  const kept = filterByScore(hits, minScore);
-
-  // 关键词路：补向量检索对专有名词、型号、错误码不敏感的短板。
-  // 字面型查询使用 buildLiteralQuery 构造的带短语/标识符的布尔查询，命中率更高。
-  // 这一路失败就退回纯向量结果，不能让主流程挂掉
-  const keyword = wantHybrid
-    ? await searchLiteralChunks(literalQuery, {
+  // 两路检索互不依赖，并行发起：
+  //   向量路 = embedTexts → searchPoints（内部串行，embedding 是 searchPoints 的输入）
+  //   关键词路 = searchLiteralChunks（走 MySQL 全文索引，不依赖 embedding）
+  // 总耗时从「embed + searchPoints + keyword」降到「max(embed + searchPoints, keyword)」，
+  // 字面型查询（route=both）能省掉关键词路的串行等待。
+  // 关键词路失败只记日志、退回纯向量结果，不能让主流程挂掉。
+  const hitsPromise = embedTexts([query]).then(([vector]) =>
+    searchPoints(vector, {
+      knowledgeBaseIds: options.knowledgeBaseIds,
+      limit: recallLimit,
+      filters: options.filters,
+    }),
+  );
+  const keywordPromise = wantHybrid
+    ? searchLiteralChunks(literalQuery, {
         knowledgeBaseIds: options.knowledgeBaseIds,
         limit: config.retrieval.hybrid.keywordLimit,
         filters: options.filters,
@@ -249,7 +249,12 @@ export const retrieveChunks = async (
         console.error("[retrieval] 关键词检索失败，只用向量结果", error);
         return [] as KeywordHit[];
       })
-    : [];
+    : Promise.resolve([] as KeywordHit[]);
+
+  const [hits, keyword] = await Promise.all([hitsPromise, keywordPromise]);
+  // 精排时会做真正的相关性判断，召回阶段的阈值可以放宽，避免在精排前误杀
+  const minScore = options.minScore ?? (wantRerank ? config.retrieval.recallMinScore : config.retrieval.minScore);
+  const kept = filterByScore(hits, minScore);
 
   if (options.stats) {
     options.stats.candidates = hits.length;

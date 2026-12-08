@@ -47,7 +47,7 @@ const chatAdapter: ChatModelAdapter = {
     if (messages.some((message) => message.content.some((part) => ATTACHMENT_PARTS.has(part.type)))) {
       throw new Error("对话只支持文字提问：请先在「我的知识库」上传文件，处理完成后就能在回答里引用它。");
     }
-
+   
     const history = messages.flatMap((message) => {
       if (message.role !== "user" && message.role !== "assistant") return [];
       const content = message.content

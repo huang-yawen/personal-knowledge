@@ -56,7 +56,8 @@ export const config = {
     },
   },
   retrieval: {
-    topK: 5,
+    // 默认进入提示词的分块数；用户可在个人中心覆盖（上限见 MAX_TOP_K），这里是未设置时的默认值
+    topK: numberEnv("RETRIEVAL_TOP_K", 5),
     // 相似度下限：低于该分数的检索结果不会进入提示词。bge-m3 的分布偏高，这个值需要用真实问题标定
     // （问答日志里的 scores 字段记录了每次实际分数），0 表示不过滤
     minScore: ratioEnv("RETRIEVAL_MIN_SCORE", 0.35),
@@ -97,7 +98,8 @@ export const config = {
   },
   chat: {
     maxHistoryMessages: 10,
-    maxAnswerTokens: 2000,
+    // 单次回答的输出上限；线上要放宽长回答时改环境变量即可，不用改代码重发
+    maxAnswerTokens: numberEnv("CHAT_MAX_ANSWER_TOKENS", 2000),
     maxMessageChars: 4000,
     // 长对话滚动摘要：超出 maxHistoryMessages 的早期消息压缩成摘要，避免长对话丢失前文
     summaryMaxChars: 800,
